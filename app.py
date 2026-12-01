@@ -174,6 +174,14 @@ def cached_get_age_mixing(df_sic, df_oee):
     return res.reset_index(drop=True) if not res.empty else res
 
 @st.cache_data(ttl=300, show_spinner=False)
+def load_data_kepatuhan(win_start, win_end):
+    """Muat + bersihkan data untuk jendela waktu audit kepatuhan (terpisah dari rentang tanggal di sidebar)."""
+    r_qc, r_sic, r_oee, _ = load_data_from_supabase(win_start, win_end)
+    c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
+    return c_oee, c_sic, c_qc
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def cached_get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date):
     return get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date)
 
@@ -913,7 +921,20 @@ try:
                 end_trend_str = end_audit_str
                 judul_trend = f"Tren Kepatuhan Harian ({periode_judul})"
 
-        compliance_res = cached_get_rapport_cards_range(df_oee_full, df_sic_full, df_qc_full, start_audit_str, end_audit_str)
+        # Data kepatuhan dimuat sesuai tanggal/bulan audit yang dipilih, TIDAK bergantung pada rentang tanggal di sidebar.
+        # (Mis. pada awal bulan sidebar hanya berisi tanggal 1, sehingga audit hari terakhir bulan lalu tidak lengkap.)
+        # Jendela = (awal audit / awal tren) - 1 hari s.d. akhir audit + 1 hari, agar tanggal kerja (cut-off 06:15) lengkap.
+        _hari_ini = pd.Timestamp.now(tz="Asia/Jakarta").date()
+        _win_start = min(pd.Timestamp(start_audit_str).date(), pd.Timestamp(start_trend_str).date()) - timedelta(days=1)
+        _win_end = min(pd.Timestamp(end_audit_str).date() + timedelta(days=1), _hari_ini)
+        if start_date <= _win_start and end_date >= _win_end:
+            df_oee_k, df_sic_k, df_qc_k = df_oee_full, df_sic_full, df_qc_full
+        else:
+            with st.spinner("Memuat data kepatuhan sesuai tanggal audit..."):
+                df_oee_k, df_sic_k, df_qc_k = load_data_kepatuhan(_win_start, _win_end)
+        st.caption(f"Data kepatuhan dimuat untuk {_win_start.strftime('%d %b %Y')} s.d. {_win_end.strftime('%d %b %Y')} (mengikuti tanggal audit, bukan filter sidebar).")
+
+        compliance_res = cached_get_rapport_cards_range(df_oee_k, df_sic_k, df_qc_k, start_audit_str, end_audit_str)
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Kepatuhan Dept OEE - SIC", compliance_res['skorDeptOEESIC'])
@@ -923,7 +944,7 @@ try:
         st.markdown("---")
         st.markdown(f"### 📈 {judul_trend}")
         
-        df_daily_trend = cached_get_daily_compliance_trend(df_oee_full, df_sic_full, df_qc_full, start_trend_str, end_trend_str)
+        df_daily_trend = cached_get_daily_compliance_trend(df_oee_k, df_sic_k, df_qc_k, start_trend_str, end_trend_str)
 
         if not df_daily_trend.empty:
             df_trend_melted = df_daily_trend.melt(
