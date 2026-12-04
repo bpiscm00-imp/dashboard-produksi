@@ -24,6 +24,7 @@ from kpi_core import (
     ALIAS_JENIS_MESIN, normalize_jenis_mesin, format_line_number, get_real_subbrand,
     DEFAULT_TARGET_PER_JAM, build_target_dict, get_target_info, get_target_capacity,
     calc_gross_per_jam, hitung_konteks_oee, hitung_komponen_oee_per_line,
+    kunci_batch, hitung_ringkasan_batch, KOLOM_RINGKASAN_BATCH,
 )
 
 st.set_page_config(page_title="Dashboard Produksi & Kepatuhan", layout="wide")
@@ -33,17 +34,7 @@ st.set_page_config(page_title="Dashboard Produksi & Kepatuhan", layout="wide")
 # ==========================================
 conn = st.connection("postgres", type="sql")
 
-@st.cache_data(ttl=300, show_spinner=False)
-def load_data_from_supabase(start_date, end_date):
-    """
-    Menarik data dari Supabase PostgreSQL dengan Server-Side Date Filtering.
-    """
-    # Filter tanggal dibaca sebagai WIB (+07:00). Kolom timestamp di Supabase bertipe timestamptz (disimpan UTC);
-    # tanpa offset, tanggal akan dibaca UTC sehingga bergeser 7 jam dari waktu penginputan sebenarnya.
-    start_str = f"{start_date} 00:00:00+07:00"
-    end_str = f"{end_date} 23:59:59+07:00"
-
-    query_oee = """
+SQL_OEE_TMPL = """
         SELECT 
             timestamp AS "TIMESTAMP",
             operator AS "OPERATOR",
@@ -65,11 +56,11 @@ def load_data_from_supabase(start_date, end_date):
             no_mesin_line AS "NO_MESIN_LINE",
             nama_mesin AS "NAMA_MESIN"
         FROM t_oee_logs
-        WHERE timestamp >= :start AND timestamp <= :end
+        {where}
         ORDER BY timestamp ASC;
     """
 
-    query_sic = """
+SQL_SIC_TMPL = """
         SELECT 
             timestamp AS "TIMESTAMP",
             operator AS "OPERATOR",
@@ -83,11 +74,11 @@ def load_data_from_supabase(start_date, end_date):
             alasan_khusus AS "ALASAN_KHUSUS",
             mesin_full AS "MESIN_FULL"
         FROM t_sic_logs
-        WHERE timestamp >= :start AND timestamp <= :end
+        {where}
         ORDER BY timestamp ASC;
     """
 
-    query_qc = """
+SQL_QC_TMPL = """
         SELECT 
             timestamp AS "TIMESTAMP",
             operator AS "OPERATOR",
@@ -102,15 +93,32 @@ def load_data_from_supabase(start_date, end_date):
             alasan_reject_repro AS "ALASAN_REJECT_REPRO",
             mesin_full AS "MESIN_FULL"
         FROM t_qc_logs
-        WHERE timestamp >= :start AND timestamp <= :end
+        {where}
         ORDER BY timestamp ASC;
     """
 
+SQL_WHERE_PERIODE = "WHERE timestamp >= :start AND timestamp <= :end"
+# Kunci batch toleran salah ketik: huruf O = angka 0, huruf I = angka 1 (sama dengan kpi_core.kunci_batch)
+SQL_WHERE_BATCH = "WHERE translate(upper(btrim(no_batch)), 'OI', '01') = ANY(:keys)"
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_data_from_supabase(start_date, end_date):
+    """
+    Menarik data dari Supabase PostgreSQL dengan Server-Side Date Filtering.
+    """
+    # Filter tanggal dibaca sebagai WIB (+07:00). Kolom timestamp di Supabase bertipe timestamptz (disimpan UTC);
+    # tanpa offset, tanggal akan dibaca UTC sehingga bergeser 7 jam dari waktu penginputan sebenarnya.
+    start_str = f"{start_date} 00:00:00+07:00"
+    end_str = f"{end_date} 23:59:59+07:00"
+
+
+
+
     params = {"start": start_str, "end": end_str}
 
-    df_oee = conn.query(query_oee, params=params, ttl=300)
-    df_sic = conn.query(query_sic, params=params, ttl=300)
-    df_qc = conn.query(query_qc, params=params, ttl=300)
+    df_oee = conn.query(SQL_OEE_TMPL.format(where=SQL_WHERE_PERIODE), params=params, ttl=300)
+    df_sic = conn.query(SQL_SIC_TMPL.format(where=SQL_WHERE_PERIODE), params=params, ttl=300)
+    df_qc = conn.query(SQL_QC_TMPL.format(where=SQL_WHERE_PERIODE), params=params, ttl=300)
 
     # Master target kapasitas per subbrand (tabel t_master_target). Jika belum ada -> kosong.
     kolom_target = ['SUBBRAND', 'JENIS_MESIN', 'NO_MESIN_LINE', 'TARGET_PER_JAM']
@@ -172,6 +180,23 @@ def cached_get_wip_operational(df_sic, df_oee):
 def cached_get_age_mixing(df_sic, df_oee):
     res = raw_get_age_mixing(df_sic, df_oee)
     return res.reset_index(drop=True) if not res.empty else res
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_ringkasan_batch(batch_keys, start_date, end_date):
+    """
+    Summary produksi per batch (Filling/Press). Riwayat SELURUH tanggal dimuat hanya untuk batch yang beraktivitas
+    pada periode, sehingga Output Total Batch tidak terpotong oleh filter tanggal.
+    """
+    keys = list(batch_keys)
+    if not keys:
+        return pd.DataFrame(columns=KOLOM_RINGKASAN_BATCH)
+    params = {"keys": keys}
+    r_oee = conn.query(SQL_OEE_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    r_sic = conn.query(SQL_SIC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    r_qc = conn.query(SQL_QC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
+    return hitung_ringkasan_batch(c_oee, c_sic, c_qc, start_date, end_date)
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_data_kepatuhan(win_start, win_end):
@@ -662,6 +687,69 @@ try:
                 )
             else:
                 st.info("Tidak ada data detail OEE pada periode ini.")
+
+            # ==========================================
+            # TABEL SUMMARY PRODUKSI PER NO BATCH (FILLING / PRESS)
+            # ==========================================
+            st.markdown("---")
+            st.markdown("### 🧾 Summary Produksi per No Batch (Filling & Press)")
+            st.caption(
+                "Menampilkan batch yang beraktivitas pada periode ini. **Output di Periode** mengikuti filter tanggal, sedangkan "
+                "**Output Total Batch** mencakup seluruh riwayat batch (semua mesin dan hari, termasuk di luar periode). "
+                "Hanya proses milik batch itu sendiri (Filling atau Press) yang dihitung. Satu batch dengan beberapa penulisan nama produk "
+                "ditampilkan dengan nama yang paling sering dipakai."
+            )
+
+            if df_oee_perf_fp.empty:
+                st.info("Tidak ada batch Filling/Press pada periode ini.")
+            else:
+                _keys_batch = tuple(sorted({kunci_batch(x) for x in df_oee_perf_fp['NO_BATCH'].dropna()}))
+                df_batch = pd.DataFrame()
+                try:
+                    with st.spinner("Memuat riwayat batch..."):
+                        df_batch = load_ringkasan_batch(_keys_batch, start_date, end_date)
+                except Exception as e_batch:
+                    st.error(f"Gagal memuat summary batch: {e_batch}")
+
+                if df_batch.empty:
+                    st.info("Tidak ada data summary batch untuk periode ini.")
+                else:
+                    fb1, fb2 = st.columns([1, 2])
+                    with fb1:
+                        pilih_proses_batch = st.multiselect("Proses:", ["Filling", "Press"], default=["Filling", "Press"], key="batch_filter_proses")
+                    with fb2:
+                        # Daftar subbrand mengikuti Proses yang dipilih; pilihan lama yang tidak relevan dibersihkan
+                        opsi_sb_batch = sorted(df_batch[df_batch['Proses'].isin(pilih_proses_batch)]['Subbrand'].dropna().unique().tolist())
+                        if "batch_filter_subbrand" in st.session_state:
+                            st.session_state["batch_filter_subbrand"] = [x for x in st.session_state["batch_filter_subbrand"] if x in opsi_sb_batch]
+                        pilih_sb_batch = st.multiselect("Subbrand (kosongkan = semua):", opsi_sb_batch, key="batch_filter_subbrand")
+
+                    df_b_view = df_batch[df_batch['Proses'].isin(pilih_proses_batch)]
+                    if pilih_sb_batch:
+                        df_b_view = df_b_view[df_b_view['Subbrand'].isin(pilih_sb_batch)]
+                    df_b_view = df_b_view.reset_index(drop=True)
+
+                    mb1, mb2, mb3, mb4 = st.columns(4)
+                    mb1.metric("Jumlah Batch", f"{len(df_b_view):,}")
+                    mb2.metric("Output di Periode", f"{df_b_view['Output di Periode'].sum():,.0f} Pcs")
+                    mb3.metric("Output Total Batch", f"{df_b_view['Output Total Batch'].sum():,.0f} Pcs")
+                    mb4.metric("Batch Lintas Periode", f"{int((df_b_view['Status'] != 'Selesai dalam periode').sum()):,}")
+
+                    if df_b_view.empty:
+                        st.info("Tidak ada batch yang sesuai dengan filter Proses/Subbrand.")
+                    else:
+                        st.dataframe(
+                            df_b_view.style.format({
+                                'Output di Periode': '{:,.0f}',
+                                'Output Total Batch': '{:,.0f}',
+                                'Reject (QC)': '{:,.0f}',
+                                'Reproses (QC)': '{:,.0f}',
+                                'Quality Rate': '{:.2f}%',
+                                'Output SIC (Total Batch)': '{:,.0f}',
+                                'Jumlah Hari': '{:,.0f}',
+                            }),
+                            use_container_width=True
+                        )
 
             # ANALISIS TREN & STABILITAS OUTPUT ANTAR CYCLE
             st.markdown("---")
