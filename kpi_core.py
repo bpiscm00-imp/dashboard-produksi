@@ -296,3 +296,120 @@ def hitung_kpi_qc(df_qc, df_oee):
         'reject_rate': (tot_reject / total_gross * 100) if total_gross > 0 else 0.0,
         'reproses_rate': (tot_reproses / total_gross * 100) if total_gross > 0 else 0.0,
     }
+
+
+# ==========================================
+# SUMMARY PRODUKSI PER NO BATCH (Filling / Press)
+# ==========================================
+_TABEL_OI = str.maketrans('OI', '01')
+
+
+def kunci_batch(x):
+    """Kunci pencocokan batch: huruf O = angka 0, huruf I = angka 1 (sama dengan engine compliance & query riwayat)."""
+    return str(x).strip().upper().translate(_TABEL_OI)
+
+
+def _modus_teks(seri, abaikan=('', '-', 'NAN', 'NONE')):
+    v = seri.astype(str).str.strip()
+    v = v[~v.str.upper().isin(abaikan)]
+    return v.mode().iloc[0] if len(v) else '-'
+
+
+def _status_periode(mulai, terakhir, p0, p1):
+    sebelum = mulai < p0
+    sesudah = terakhir > p1
+    if sebelum and sesudah:
+        return 'Lintas periode (sebelum & sesudah)'
+    if sebelum:
+        return 'Lanjutan dari sebelum periode'
+    if sesudah:
+        return 'Dimulai di periode, berlanjut setelahnya'
+    return 'Selesai dalam periode'
+
+
+KOLOM_RINGKASAN_BATCH = [
+    'Tanggal Mulai', 'Tanggal Terakhir', 'Jumlah Hari', 'No Batch', 'Subbrand', 'Proses',
+    'Output di Periode', 'Output Total Batch', 'Reject (QC)', 'Reproses (QC)', 'Quality Rate',
+    'Output SIC (Total Batch)', 'Status'
+]
+
+
+def hitung_ringkasan_batch(df_oee, df_sic, df_qc, start_date, end_date):
+    """
+    Summary produksi per no batch untuk proses Filling dan Press.
+    - df_oee / df_sic / df_qc : data SEMUA RIWAYAT batch terkait (sudah melalui clean_data), bukan hanya periode.
+    - Batch yang tampil = batch yang punya baris OEE Filling/Press pada [start_date, end_date] (tanggal input, WIB).
+    - 'Output di Periode' hanya yang jatuh di periode; 'Output Total Batch' = seluruh riwayat (semua mesin & hari).
+    - Satu baris per (batch, proses). Proses lain (Mixing, Hammer, Packing, dst.) tidak dihitung.
+    - Reject/Reproses dihitung langsung dari QC per batch (tanpa penggandaan oleh banyaknya baris OEE).
+    """
+    kosong = pd.DataFrame(columns=KOLOM_RINGKASAN_BATCH)
+    if df_oee is None or df_oee.empty:
+        return kosong
+
+    p0, p1 = pd.Timestamp(start_date).normalize(), pd.Timestamp(end_date).normalize()
+
+    def _siapkan(df):
+        d = df.copy()
+        d['_JENIS'] = d['NAMA_MESIN'].astype(str).str.strip().str.title()
+        d = d[d['_JENIS'].str.contains('Filling|Press', case=False, na=False)].copy()
+        d['PROSES_GRUP'] = np.where(d['_JENIS'].str.contains('Filling', case=False, na=False), 'Filling', 'Press')
+        d['BATCH_KEY'] = d['NO_BATCH'].map(kunci_batch)
+        return d
+
+    o = _siapkan(df_oee)
+    if o.empty:
+        return kosong
+    o['TGL'] = pd.to_datetime(o['TIMESTAMP'], errors='coerce').dt.normalize()
+    o = o[o['TGL'].notna()]
+    o['OUT'] = pd.to_numeric(o['CAPAIN_PRODUKSI_PCS'], errors='coerce').fillna(0)
+    o['SUBBRAND_DISPLAY'] = o.apply(get_real_subbrand, axis=1)
+    o['DI_PERIODE'] = (o['TGL'] >= p0) & (o['TGL'] <= p1)
+    o['OUT_PERIODE'] = np.where(o['DI_PERIODE'], o['OUT'], 0)
+
+    kunci = ['BATCH_KEY', 'PROSES_GRUP']
+    agg = o.groupby(kunci).agg(
+        _no_batch=('NO_BATCH', _modus_teks),
+        Subbrand=('SUBBRAND_DISPLAY', _modus_teks),
+        _mulai=('TGL', 'min'),
+        _terakhir=('TGL', 'max'),
+        **{'Jumlah Hari': ('TGL', 'nunique')},
+        **{'Output di Periode': ('OUT_PERIODE', 'sum')},
+        **{'Output Total Batch': ('OUT', 'sum')},
+        _n_periode=('DI_PERIODE', 'sum'),
+    ).reset_index()
+    agg = agg[agg['_n_periode'] > 0].copy()
+    if agg.empty:
+        return kosong
+
+    # SIC (pembanding) dan QC per batch & proses
+    if df_sic is not None and not df_sic.empty:
+        s = _siapkan(df_sic)
+        s['_OUT'] = pd.to_numeric(s['OUTPUT_PCS'], errors='coerce').fillna(0)
+        sic_g = s.groupby(kunci)['_OUT'].sum().rename('Output SIC (Total Batch)').reset_index()
+        agg = agg.merge(sic_g, on=kunci, how='left')
+    else:
+        agg['Output SIC (Total Batch)'] = 0.0
+
+    if df_qc is not None and not df_qc.empty:
+        q = _siapkan(df_qc)
+        q['_REJ'] = pd.to_numeric(q['REJECT_PCS'], errors='coerce').fillna(0)
+        q['_REP'] = pd.to_numeric(q['REPROSES_PCS'], errors='coerce').fillna(0)
+        qc_g = q.groupby(kunci).agg(**{'Reject (QC)': ('_REJ', 'sum'), 'Reproses (QC)': ('_REP', 'sum')}).reset_index()
+        agg = agg.merge(qc_g, on=kunci, how='left')
+    else:
+        agg['Reject (QC)'] = 0.0
+        agg['Reproses (QC)'] = 0.0
+
+    for c in ('Output SIC (Total Batch)', 'Reject (QC)', 'Reproses (QC)'):
+        agg[c] = agg[c].fillna(0.0)
+
+    denom = agg['Output Total Batch'] + agg['Reject (QC)'] + agg['Reproses (QC)']
+    agg['Quality Rate'] = np.where(denom > 0, agg['Output Total Batch'] / denom * 100, 100.0)
+    agg['Tanggal Mulai'] = agg['_mulai'].dt.strftime('%Y-%m-%d')
+    agg['Tanggal Terakhir'] = agg['_terakhir'].dt.strftime('%Y-%m-%d')
+    agg['No Batch'] = agg['_no_batch']
+    agg['Proses'] = agg['PROSES_GRUP']
+    agg['Status'] = [_status_periode(m, t, p0, p1) for m, t in zip(agg['_mulai'], agg['_terakhir'])]
+
+    return agg.sort_values(['_mulai', 'No Batch'], ascending=[False, True])[KOLOM_RINGKASAN_BATCH].reset_index(drop=True)
