@@ -25,6 +25,7 @@ from kpi_core import (
     DEFAULT_TARGET_PER_JAM, build_target_dict, get_target_info, get_target_capacity,
     calc_gross_per_jam, hitung_konteks_oee, hitung_komponen_oee_per_line,
     kunci_batch, hitung_ringkasan_batch, KOLOM_RINGKASAN_BATCH,
+    kelompok_proses, hitung_prefilling_runs, filter_runs_periode, skor_prefilling, hitung_packing,
 )
 
 st.set_page_config(page_title="Dashboard Produksi & Kepatuhan", layout="wide")
@@ -196,6 +197,20 @@ def load_ringkasan_batch(batch_keys, start_date, end_date):
     r_qc = conn.query(SQL_QC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
     c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
     return hitung_ringkasan_batch(c_oee, c_sic, c_qc, start_date, end_date)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_prefilling_runs(batch_keys):
+    """Riwayat penuh batch Pre-Filling (Mixing/TR/Hammer) -> satu baris per batch & proses, lengkap dengan bobot Kg."""
+    keys = list(batch_keys)
+    if not keys:
+        return pd.DataFrame(), pd.DataFrame()
+    params = {"keys": keys}
+    r_oee = conn.query(SQL_OEE_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    r_sic = conn.query(SQL_SIC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    r_qc = conn.query(SQL_QC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
+    return hitung_prefilling_runs(c_oee, c_sic, c_qc)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -438,8 +453,10 @@ try:
     df_oee_full = df_oee.copy()
 
     # TAB NAVIGATION
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-        "📊 Ringkasan Eksekutif & OEE", 
+    tab1, tab_pre, tab_pack, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        "📊 Proses Filling: Ringkasan & OEE",
+        "🧪 Proses Pre-Filling (Kg)",
+        "📦 Proses Packing (Pcs)",
         "🔍 Kualitas (QC) & Alur", 
         "⚠️ Verifikasi Data Anomali",
         "📋 Kepatuhan & Rapport Card",
@@ -1320,6 +1337,163 @@ try:
                 )
             else:
                 st.info("Data Age Mixing tidak ditemukan pada periode ini.")
+
+    # ==========================================
+    # TAB PRE-FILLING: MIXING, TR, HAMMER (KG)
+    # ==========================================
+    with tab_pre:
+        st.subheader("🧪 Proses Pre-Filling: Mixing, TR & Hammer (Satuan Kg)")
+        st.caption(
+            "Satuan **Kg**, terpisah dari Filling/Press (Pcs). **Bobot batch** diambil dari output SIC yang berulang di setiap cycle "
+            "(satu nilai per mesin, tidak dijumlahkan antar cycle). Bila kosong pada Mixing 500/200 Kg, dipakai angka kapasitas pada nama mesin. "
+            "Output dihitung sekali per batch pada **tanggal selesai**-nya. Proses Timbang dikecualikan."
+        )
+        df_pre_anchor = df_oee[df_oee['NAMA_MESIN'].map(kelompok_proses).isin(['Mixing', 'TR', 'Hammer'])] if not df_oee.empty else df_oee
+        if df_pre_anchor.empty:
+            st.info("Tidak ada data Mixing/TR/Hammer pada periode ini.")
+        else:
+            _keys_pre = tuple(sorted({kunci_batch(x) for x in df_pre_anchor['NO_BATCH'].dropna()}))
+            runs_all, mesin_all = pd.DataFrame(), pd.DataFrame()
+            try:
+                with st.spinner("Memuat riwayat batch Pre-Filling..."):
+                    runs_all, mesin_all = load_prefilling_runs(_keys_pre)
+            except Exception as e_pre:
+                st.error(f"Gagal memuat data Pre-Filling: {e_pre}")
+            runs_p, mesin_p = filter_runs_periode(runs_all, mesin_all, start_date, end_date)
+
+            if runs_p is None or runs_p.empty:
+                st.info("Tidak ada batch Pre-Filling yang selesai pada periode ini.")
+            else:
+                skor_pre = skor_prefilling(runs_p)
+                kol_pre = st.columns(3)
+                for kol, g, ikon in zip(kol_pre, ('Mixing', 'TR', 'Hammer'), ('🧪', '🔩', '🔨')):
+                    with kol:
+                        sk = skor_pre[g]
+                        st.markdown(f"#### {ikon} {g}")
+                        st.metric("Output", f"{sk['output_kg']:,.0f} Kg")
+                        a1, a2 = st.columns(2)
+                        a1.metric("Jumlah Batch", f"{sk['jumlah_batch']:,}")
+                        a2.metric("Kg per Jam", "N/A" if pd.isna(sk['kg_per_jam']) else f"{sk['kg_per_jam']:,.1f}")
+                        b1, b2 = st.columns(2)
+                        b1.metric("Quality Rate", "N/A" if pd.isna(sk['quality']) else f"{sk['quality']:.2f} %")
+                        b2.metric("Reject + Reproses", f"{sk['reject_kg'] + sk['reproses_kg']:,.0f} Kg")
+                        if sk['batch_tanpa_kg']:
+                            st.caption(f"⚠️ {sk['batch_tanpa_kg']} batch belum tercatat kg-nya (tidak ikut dihitung).")
+                st.caption("Output tidak dijumlahkan antar proses karena batch yang sama melewati beberapa proses (Mixing → TR → Hammer).")
+
+                warna_pre = {'Mixing': '#F28E2B', 'TR': '#E15759', 'Hammer': '#B07AA1'}
+                gc1, gc2 = st.columns(2)
+                with gc1:
+                    if mesin_p is not None and not mesin_p.empty:
+                        df_gm = mesin_p.groupby(['Proses', 'Mesin'], as_index=False)['Kg'].sum().sort_values('Kg', ascending=False)
+                        fig_gm = px.bar(df_gm, x='Mesin', y='Kg', color='Proses', color_discrete_map=warna_pre, title="Output per Mesin (Kg)", text_auto=',.0f')
+                        fig_gm.update_layout(xaxis_title="Mesin", yaxis_title="Output (Kg)", legend_title="Proses")
+                        st.plotly_chart(fig_gm, use_container_width=True)
+                with gc2:
+                    df_gt = runs_p.assign(Kg=runs_p['_kg'].fillna(0)).groupby(['Tanggal Selesai', 'Proses'], as_index=False)['Kg'].sum()
+                    fig_gt = px.line(df_gt, x='Tanggal Selesai', y='Kg', color='Proses', color_discrete_map=warna_pre, markers=True, title="Tren Harian Output (Kg)")
+                    fig_gt.update_layout(xaxis_title="Tanggal Selesai", yaxis_title="Output (Kg)", legend_title="Proses")
+                    st.plotly_chart(fig_gt, use_container_width=True)
+
+                st.markdown("### 📋 Detail Batch Pre-Filling")
+                pilih_proses_pre = st.multiselect("Proses:", ['Mixing', 'TR', 'Hammer'], default=['Mixing', 'TR', 'Hammer'], key="pre_filter_proses")
+                kolom_tampil_pre = ['Tanggal Mulai', 'Tanggal Selesai', 'No Batch', 'Subbrand', 'Proses', 'Mesin', 'Bobot Batch (Kg)', 'Sumber Kg',
+                                    'Durasi (Jam)', 'Kg per Jam', 'Man Power', 'Reject (Kg)', 'Reproses (Kg)', 'Quality Rate']
+                df_pre_view = runs_p[runs_p['Proses'].isin(pilih_proses_pre)][kolom_tampil_pre].sort_values(['Tanggal Selesai', 'No Batch'], ascending=[False, True]).reset_index(drop=True)
+                df_pre_view = apply_column_filters(df_pre_view, "pre_tbl")
+                if df_pre_view.empty:
+                    st.info("Tidak ada baris yang sesuai filter.")
+                else:
+                    st.dataframe(
+                        df_pre_view.style.format({'Bobot Batch (Kg)': '{:,.1f}', 'Durasi (Jam)': '{:,.2f}', 'Kg per Jam': '{:,.1f}', 'Man Power': '{:,.0f}',
+                                                  'Reject (Kg)': '{:,.1f}', 'Reproses (Kg)': '{:,.1f}', 'Quality Rate': '{:.2f}%'}, na_rep="-"),
+                        use_container_width=True)
+
+    # ==========================================
+    # TAB PACKING: MANUAL (TANPA MESIN) & BERBASIS MESIN
+    # ==========================================
+    with tab_pack:
+        st.subheader("📦 Proses Packing (Satuan Pcs)")
+        pk = hitung_packing(df_oee, df_qc, df_sic, df_target)
+        sub_man, sub_mesin = st.tabs(["🖐️ Packing Manual (tanpa mesin)", "⚙️ Conveyer, Blister & Sealer/Kartoning (berbasis mesin)"])
+
+        def _tampil_detail_packing(kelompok, kunci):
+            dd = pk['detail']
+            dd = dd[dd['Kelompok'] == kelompok].drop(columns=['Kelompok']).reset_index(drop=True)
+            dd = apply_column_filters(dd, kunci)
+            if dd.empty:
+                st.info("Tidak ada baris yang sesuai filter.")
+            else:
+                st.dataframe(dd.style.format({'Output (Pcs)': '{:,.0f}', 'Reject Kemasan (OEE)': '{:,.0f}', 'Durasi (Menit)': '{:,.0f}', 'Man Power': '{:,.0f}',
+                                              'Pcs per Jam-Orang': '{:,.1f}', 'Output per Jam': '{:,.0f}', 'Target per Jam': '{:,.0f}', 'Performance': '{:.2f}%'}, na_rep="-"),
+                             use_container_width=True)
+
+        def _grafik_packing(kelompok, warna, judul_mesin):
+            gA, gB = st.columns(2)
+            pm = pk['per_mesin']
+            pm = pm[pm['Kelompok'] == kelompok].sort_values('Output (Pcs)', ascending=False)
+            hr = pk['harian']
+            hr = hr[hr['Kelompok'] == kelompok]
+            with gA:
+                if not pm.empty:
+                    f1 = px.bar(pm, x='Mesin', y='Output (Pcs)', title=f"Output per {judul_mesin} (Pcs)", text_auto=',.0f', color_discrete_sequence=[warna])
+                    f1.update_layout(xaxis_title=judul_mesin, yaxis_title="Output (Pcs)")
+                    st.plotly_chart(f1, use_container_width=True)
+            with gB:
+                if not hr.empty:
+                    f2 = px.line(hr, x='Tanggal', y='Output (Pcs)', markers=True, title="Tren Harian Output (Pcs)", color_discrete_sequence=[warna])
+                    f2.update_layout(xaxis_title="Tanggal", yaxis_title="Output (Pcs)")
+                    st.plotly_chart(f2, use_container_width=True)
+
+        with sub_man:
+            sk = pk['manual']
+            if not sk:
+                st.info("Tidak ada data Packing manual pada periode ini.")
+            else:
+                st.caption("Proses **manual tanpa mesin**: OEE, Availability, dan Performance tidak dihitung. Produktivitas diukur per jam-orang (Output ÷ (durasi jam × man power)). "
+                           "Quality Rate = Output ÷ (Output + Reject QC + Reproses QC).")
+                r1 = st.columns(4)
+                r1[0].metric("Total Output", f"{sk['output']:,.0f} Pcs")
+                r1[1].metric("Reject Kemasan (OEE)", f"{sk['reject_kemas']:,.0f} Pcs")
+                r1[2].metric("Reject + Reproses (QC)", f"{sk['qc_reject'] + sk['qc_reproses']:,.0f} Pcs")
+                r1[3].metric("Quality Rate", "N/A" if pd.isna(sk['quality']) else f"{sk['quality']:.2f} %")
+                r2 = st.columns(4)
+                r2[0].metric("Produktivitas", "N/A" if pd.isna(sk['pcs_jam_orang']) else f"{sk['pcs_jam_orang']:,.1f} Pcs/Jam-Orang")
+                r2[1].metric("Rata-rata Man Power", "N/A" if pd.isna(sk['man_power_rata2']) else f"{sk['man_power_rata2']:,.1f} Orang")
+                r2[2].metric("Jumlah Line Aktif", f"{sk['jumlah_mesin']:,}")
+                r2[3].metric("Jumlah Batch", f"{sk['jumlah_batch']:,}")
+                _grafik_packing('Packing Manual', '#8E6BBF', 'Line')
+                st.markdown("### 📋 Detail Packing Manual")
+                _tampil_detail_packing('Packing Manual', "pack_man_tbl")
+
+        with sub_mesin:
+            sk = pk['mesin']
+            st.caption("Proses **berbasis mesin** (Blister, Conveyer). Sealer/Kartoning belum punya form OEE sehingga hanya terlihat dari SIC (tabel di bawah).")
+            if not sk:
+                st.info("Tidak ada data OEE Blister/Conveyer pada periode ini.")
+            else:
+                r1 = st.columns(4)
+                r1[0].metric("Total Output", f"{sk['output']:,.0f} Pcs")
+                r1[1].metric("Reject Kemasan (OEE)", f"{sk['reject_kemas']:,.0f} Pcs")
+                r1[2].metric("Reject + Reproses (QC)", f"{sk['qc_reject'] + sk['qc_reproses']:,.0f} Pcs")
+                r1[3].metric("Quality Rate", "N/A" if pd.isna(sk['quality']) else f"{sk['quality']:.2f} %")
+                r2 = st.columns(4)
+                r2[0].metric("Output per Jam", "N/A" if pd.isna(sk['output_per_jam']) else f"{sk['output_per_jam']:,.0f} Pcs/Jam")
+                r2[1].metric("Performance Rate", "N/A" if sk['performance'] is None else f"{sk['performance']:.2f} %")
+                r2[2].metric("Availability Rate", "N/A" if sk['availability'] is None else f"{sk['availability']:.0f} %")
+                r2[3].metric("Nilai OEE", "N/A" if sk['oee'] is None else f"{sk['oee']:.2f} %")
+                if sk['performance'] is None:
+                    st.info("Performance, Availability, dan OEE akan tampil setelah target kapasitas **khusus jenis mesin** diisi di `t_master_target` "
+                            "(kolom `jenis_mesin` = Blister / Conveyer). Target umum per subbrand tidak dipakai karena itu kecepatan Filling.")
+                else:
+                    st.caption(f"Performance dihitung dari {sk['cakupan_target']:.0%} baris yang punya target khusus mesin.")
+                _grafik_packing('Packing Mesin', '#6B5B95', 'Mesin')
+                st.markdown("### 📋 Detail Packing Mesin")
+                _tampil_detail_packing('Packing Mesin', "pack_mesin_tbl")
+            if not pk['sic_mesin'].empty:
+                st.markdown("### 🧾 Output SIC per Mesin (termasuk Sealer/Kartoning)")
+                st.dataframe(pk['sic_mesin'].style.format({'Output SIC (Pcs)': '{:,.0f}', 'Jumlah Batch': '{:,.0f}'}), use_container_width=True)
+
 
     # ==========================================
     # TAB 6: REPORT HARIAN (H-1) -> PDF / PNG A4
