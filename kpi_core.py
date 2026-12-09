@@ -3,6 +3,7 @@ kpi_core.py
 Logika perhitungan bersama (TANPA Streamlit) yang dipakai oleh dashboard (app.py) dan report harian (report_engine.py),
 sehingga angka di dashboard dan report selalu identik.
 """
+import re
 import pandas as pd
 import numpy as np
 
@@ -413,3 +414,313 @@ def hitung_ringkasan_batch(df_oee, df_sic, df_qc, start_date, end_date):
     agg['Status'] = [_status_periode(m, t, p0, p1) for m, t in zip(agg['_mulai'], agg['_terakhir'])]
 
     return agg.sort_values(['_mulai', 'No Batch'], ascending=[False, True])[KOLOM_RINGKASAN_BATCH].reset_index(drop=True)
+
+
+# ==========================================
+# PENGELOMPOKAN PROSES: PRE-FILLING / FILLING / PACKING
+# ==========================================
+def kelompok_proses(nama_mesin):
+    """
+    Kelompok proses dari NAMA_MESIN (sudah dinormalisasi clean_data).
+      Pre-Filling (Kg)  : 'Mixing', 'TR', 'Hammer'      (Timbang dikecualikan)
+      Packing berbasis mesin (Pcs): 'Packing Mesin'    (Blister, Conveyer, Sealer/Kartoning)
+      Packing manual (Pcs): 'Packing Manual'           (Packing Line / Line Packing, tanpa mesin)
+    Filling & Press ditangani oleh Tab Filling dan tidak dikelompokkan di sini. Return None bila di luar kelompok.
+    """
+    n = str(nama_mesin).strip().upper()
+    if n.startswith('MIXING'):
+        return 'Mixing'
+    if re.match(r'^TR(\b|$)', n):
+        return 'TR'
+    if n.startswith('HAMMER'):
+        return 'Hammer'
+    if any(k in n for k in ('BLISTER', 'CONVEYER', 'SEALER', 'KARTONING')):
+        return 'Packing Mesin'
+    if 'PACKING' in n:
+        return 'Packing Manual'
+    return None
+
+
+def nominal_kg_mesin(teks_mesin):
+    """Kapasitas nominal dari nama mesin, mis. 'Mixing 500 Kg - 107' -> 500. Tidak ada angka kg -> NaN."""
+    m = re.search(r'MIXING\s+(\d+)\s*KG', str(teks_mesin).upper())
+    return float(m.group(1)) if m else np.nan
+
+
+def _label_mesin(nama_mesin, no_line):
+    nm = str(nama_mesin).strip()
+    if nm.upper() == 'TR':
+        nm = 'TR'
+    ln = _norm_line_target(no_line)
+    return f"{nm} - {ln}" if ln else nm
+
+
+def _modus_positif(seri):
+    v = pd.to_numeric(seri, errors='coerce')
+    v = v[v > 0]
+    return v.mode().iloc[0] if len(v) else np.nan
+
+
+KOLOM_PREFILLING = [
+    'Tanggal Mulai', 'Tanggal Selesai', 'No Batch', 'Subbrand', 'Proses', 'Mesin',
+    'Bobot Batch (Kg)', 'Sumber Kg', 'Durasi (Jam)', 'Kg per Jam', 'Man Power',
+    'Reject (Kg)', 'Reproses (Kg)', 'Quality Rate'
+]
+
+
+def hitung_prefilling_runs(df_oee, df_sic, df_qc):
+    """
+    Satu baris = satu batch pada satu proses Pre-Filling (Mixing / TR / Hammer), dihitung dari RIWAYAT penuh batch.
+    - Bobot batch (Kg): output SIC pada Mixing/TR/Hammer berulang di setiap cycle (bukan kumulatif), jadi dipakai SATU nilai
+      (modus nilai > 0) per mesin, bukan dijumlahkan antar cycle. Bila SIC kosong/0 dipakai angka kapasitas dari nama mesin
+      ('Mixing 500 Kg' -> 500). Bila keduanya tidak ada -> NaN ('Belum dicatat').
+    - Tanggal Selesai = tanggal OEE terakhir batch pada proses tsb; output dihitung pada tanggal ini (tidak dobel antar periode).
+    Return (df_runs, df_per_mesin).
+    """
+    kosong_r = pd.DataFrame(columns=KOLOM_PREFILLING + ['_mulai', '_selesai', '_kg', '_batch_key', '_reject', '_reproses'])
+    kosong_m = pd.DataFrame(columns=['Proses', 'Mesin', 'Kg', '_selesai', '_batch_key'])
+    if df_oee is None or df_oee.empty:
+        return kosong_r, kosong_m
+
+    GRUP = ('Mixing', 'TR', 'Hammer')
+    o = df_oee.copy()
+    o['GRUP'] = o['NAMA_MESIN'].map(kelompok_proses)
+    o = o[o['GRUP'].isin(GRUP)].copy()
+    if o.empty:
+        return kosong_r, kosong_m
+    o['BATCH_KEY'] = o['NO_BATCH'].map(kunci_batch)
+    o['TGL'] = pd.to_datetime(o['TIMESTAMP'], errors='coerce').dt.normalize()
+    o = o[o['TGL'].notna()]
+    o['MENIT'] = pd.to_numeric(o.get('Durasi Bersih', 0), errors='coerce').fillna(0)
+    o['MP'] = pd.to_numeric(o.get('JUMLAH_MAN_POWER', 0), errors='coerce').fillna(0)
+    o['MESIN_KEY'] = [_label_mesin(a, b) for a, b in zip(o['NAMA_MESIN'], o.get('NO_MESIN_LINE', pd.Series('', index=o.index)))]
+    o['SUBBRAND_DISPLAY'] = o.apply(get_real_subbrand, axis=1)
+
+    agg = o.groupby(['BATCH_KEY', 'GRUP']).agg(
+        _no_batch=('NO_BATCH', _modus_teks), Subbrand=('SUBBRAND_DISPLAY', _modus_teks),
+        _mulai=('TGL', 'min'), _selesai=('TGL', 'max'), _menit=('MENIT', 'sum'), **{'Man Power': ('MP', 'max')},
+        _mesin_oee=('MESIN_KEY', lambda x: sorted(set(x))),
+    ).reset_index()
+
+    # --- bobot dari SIC (modus nilai > 0 per mesin)
+    bobot_sic = {}
+    if df_sic is not None and not df_sic.empty:
+        sc = df_sic.copy()
+        sc['GRUP'] = sc['NAMA_MESIN'].map(kelompok_proses)
+        sc = sc[sc['GRUP'].isin(GRUP)].copy()
+        if not sc.empty:
+            sc['BATCH_KEY'] = sc['NO_BATCH'].map(kunci_batch)
+            sc['MESIN_KEY'] = [_label_mesin(a, b) for a, b in zip(sc['NAMA_MESIN'], sc.get('NO_MESIN_LINE', pd.Series('', index=sc.index)))]
+            g = sc.groupby(['BATCH_KEY', 'GRUP', 'MESIN_KEY'])['OUTPUT_PCS'].apply(_modus_positif)
+            for (bk, gr, mk), v in g.items():
+                bobot_sic.setdefault((bk, gr), {})[mk] = v
+
+    # --- reject / reproses QC per batch & proses
+    qc_map = {}
+    if df_qc is not None and not df_qc.empty:
+        q = df_qc.copy()
+        q['GRUP'] = q['NAMA_MESIN'].map(kelompok_proses)
+        q = q[q['GRUP'].isin(GRUP)].copy()
+        if not q.empty:
+            q['BATCH_KEY'] = q['NO_BATCH'].map(kunci_batch)
+            q['_REJ'] = pd.to_numeric(q['REJECT_PCS'], errors='coerce').fillna(0)
+            q['_REP'] = pd.to_numeric(q['REPROSES_PCS'], errors='coerce').fillna(0)
+            qq = q.groupby(['BATCH_KEY', 'GRUP'])[['_REJ', '_REP']].sum()
+            for (bk, gr), r in qq.iterrows():
+                qc_map[(bk, gr)] = (float(r['_REJ']), float(r['_REP']))
+
+    baris, baris_mesin = [], []
+    for r in agg.to_dict('records'):
+        bk, gr = r['BATCH_KEY'], r['GRUP']
+        sic_m = bobot_sic.get((bk, gr), {})
+        # Mesin yang dihitung = mesin pada OEE batch ini. Baris SIC pada nomor mesin lain umumnya salah input (nyasar)
+        # dan tidak dijumlahkan, agar bobot batch tidak terhitung ganda.
+        total, sumber = 0.0, set()
+        ada = False
+        for mk in sorted(set(r['_mesin_oee'])):
+            v = sic_m.get(mk, np.nan)
+            sm = 'SIC'
+            if pd.isna(v):
+                v = nominal_kg_mesin(mk)
+                sm = 'Nominal mesin'
+            if pd.isna(v):
+                continue
+            ada = True
+            total += float(v)
+            sumber.add(sm)
+            baris_mesin.append({'Proses': gr, 'Mesin': mk, 'Kg': float(v), '_selesai': r['_selesai'], '_batch_key': bk})
+        if not ada:
+            # Cadangan: nomor mesin OEE tidak cocok dengan SIC -> pakai bobot SIC (modus) satu kali
+            nilai_sic = [x for x in sic_m.values() if not pd.isna(x)]
+            if nilai_sic:
+                v = float(pd.Series(nilai_sic).mode().iloc[0])
+                ada, total = True, v
+                sumber.add('SIC')
+                baris_mesin.append({'Proses': gr, 'Mesin': ', '.join(sorted(set(r['_mesin_oee']))), 'Kg': v, '_selesai': r['_selesai'], '_batch_key': bk})
+        kg = total if ada else np.nan
+        sumber_txt = ' + '.join(sorted(sumber)) if ada else 'Belum dicatat'
+        jam = r['_menit'] / 60.0
+        rej, rep = qc_map.get((bk, gr), (0.0, 0.0))
+        mutu = (kg / (kg + rej + rep) * 100) if (ada and (kg + rej + rep) > 0) else np.nan
+        baris.append({
+            'Tanggal Mulai': r['_mulai'].strftime('%Y-%m-%d'), 'Tanggal Selesai': r['_selesai'].strftime('%Y-%m-%d'),
+            'No Batch': r['_no_batch'], 'Subbrand': r['Subbrand'], 'Proses': gr, 'Mesin': ', '.join(r['_mesin_oee']),
+            'Bobot Batch (Kg)': kg, 'Sumber Kg': sumber_txt, 'Durasi (Jam)': round(jam, 2),
+            'Kg per Jam': (kg / jam) if (ada and jam > 0) else np.nan, 'Man Power': r['Man Power'],
+            'Reject (Kg)': rej, 'Reproses (Kg)': rep, 'Quality Rate': mutu,
+            '_mulai': r['_mulai'], '_selesai': r['_selesai'], '_kg': kg, '_batch_key': bk, '_reject': rej, '_reproses': rep,
+        })
+    df_runs = pd.DataFrame(baris)
+    df_m = pd.DataFrame(baris_mesin) if baris_mesin else kosong_m
+    return df_runs, df_m
+
+
+def filter_runs_periode(df_runs, df_per_mesin, start_date, end_date):
+    """Ambil run/mesin yang Tanggal Selesai-nya jatuh di periode (setiap run dihitung sekali, pada tanggal selesainya)."""
+    p0, p1 = pd.Timestamp(start_date).normalize(), pd.Timestamp(end_date).normalize()
+    if df_runs is None or df_runs.empty:
+        return df_runs, df_per_mesin
+    r = df_runs[(df_runs['_selesai'] >= p0) & (df_runs['_selesai'] <= p1)].reset_index(drop=True)
+    if df_per_mesin is None or df_per_mesin.empty:
+        return r, df_per_mesin
+    m = df_per_mesin[(df_per_mesin['_selesai'] >= p0) & (df_per_mesin['_selesai'] <= p1)].reset_index(drop=True)
+    return r, m
+
+
+def skor_prefilling(df_runs):
+    """Scorecard per proses Pre-Filling (Mixing, TR, Hammer) dalam Kg. Tidak dijumlahkan antar proses (batch sama melewati beberapa proses)."""
+    hasil = {}
+    for g in ('Mixing', 'TR', 'Hammer'):
+        d = df_runs[df_runs['Proses'] == g] if (df_runs is not None and not df_runs.empty) else pd.DataFrame()
+        if d.empty:
+            hasil[g] = {'output_kg': 0.0, 'jumlah_batch': 0, 'batch_tanpa_kg': 0, 'kg_per_jam': np.nan,
+                        'quality': np.nan, 'reject_kg': 0.0, 'reproses_kg': 0.0, 'total_jam': 0.0}
+            continue
+        ada = d['_kg'].notna()
+        jam = pd.to_numeric(d['Durasi (Jam)'], errors='coerce').fillna(0)
+        kg_ada = float(d.loc[ada, '_kg'].sum())
+        ok = ada & (jam > 0)
+        kg_jam = float(d.loc[ok, '_kg'].sum() / jam[ok].sum()) if jam[ok].sum() > 0 else np.nan
+        rej, rep = float(d.loc[ada, '_reject'].sum()), float(d.loc[ada, '_reproses'].sum())
+        mutu = kg_ada / (kg_ada + rej + rep) * 100 if (kg_ada + rej + rep) > 0 else np.nan
+        hasil[g] = {'output_kg': kg_ada, 'jumlah_batch': int(len(d)), 'batch_tanpa_kg': int((~ada).sum()),
+                    'kg_per_jam': kg_jam, 'quality': mutu, 'reject_kg': rej, 'reproses_kg': rep,
+                    'total_jam': float(jam.sum())}
+    return hasil
+
+
+# ==========================================
+# PROSES PACKING (Pcs): manual (tanpa mesin) & berbasis mesin (Blister, Conveyer, Sealer/Kartoning)
+# ==========================================
+KOLOM_PACKING_DETAIL = [
+    'Tanggal', 'No Batch', 'Subbrand', 'Kelompok', 'Mesin', 'Output (Pcs)', 'Reject Kemasan (OEE)',
+    'Durasi (Menit)', 'Man Power', 'Pcs per Jam-Orang', 'Output per Jam', 'Target per Jam', 'Sumber Target', 'Performance'
+]
+
+
+def hitung_packing(df_oee, df_qc, df_sic, df_target):
+    """
+    Packing manual: Output, Reject, Quality, Produktivitas (Pcs per Jam-Orang). TIDAK ada OEE/Availability/Performance (tanpa mesin).
+    Packing mesin (Blister, Conveyer, Sealer/Kartoning): Output, Reject, Quality, Output per Jam; Performance & OEE hanya dihitung
+    dari baris yang punya target KHUSUS jenis mesin di master target (target umum subbrand & bawaan 2.500 pcs/jam TIDAK dipakai).
+    Quality = Output / (Output + Reject QC + Reproses QC), sama dengan definisi di Tab Filling.
+    """
+    hasil = {'manual': None, 'mesin': None, 'detail': pd.DataFrame(columns=KOLOM_PACKING_DETAIL),
+             'harian': pd.DataFrame(columns=['Tanggal', 'Kelompok', 'Output (Pcs)']),
+             'per_mesin': pd.DataFrame(columns=['Kelompok', 'Mesin', 'Output (Pcs)', 'Reject Kemasan (OEE)', 'Durasi (Jam)']),
+             'sic_mesin': pd.DataFrame(columns=['Mesin', 'Output SIC (Pcs)', 'Jumlah Batch'])}
+    GR = ('Packing Manual', 'Packing Mesin')
+
+    # --- QC per kelompok
+    qc_sum = {g: (0.0, 0.0) for g in GR}
+    if df_qc is not None and not df_qc.empty:
+        q = df_qc.copy()
+        q['KELOMPOK'] = q['NAMA_MESIN'].map(kelompok_proses)
+        for g in GR:
+            x = q[q['KELOMPOK'] == g]
+            qc_sum[g] = (float(pd.to_numeric(x['REJECT_PCS'], errors='coerce').fillna(0).sum()),
+                         float(pd.to_numeric(x['REPROSES_PCS'], errors='coerce').fillna(0).sum()))
+
+    # --- SIC (pembanding & satu-satunya sumber untuk Sealer/Kartoning)
+    if df_sic is not None and not df_sic.empty:
+        sc = df_sic.copy()
+        sc['KELOMPOK'] = sc['NAMA_MESIN'].map(kelompok_proses)
+        sc = sc[sc['KELOMPOK'] == 'Packing Mesin'].copy()
+        if not sc.empty:
+            sc['_OUT'] = pd.to_numeric(sc['OUTPUT_PCS'], errors='coerce').fillna(0)
+            sc['Mesin'] = sc['NAMA_MESIN'].astype(str).str.strip().str.title()
+            hasil['sic_mesin'] = sc.groupby('Mesin').agg(**{'Output SIC (Pcs)': ('_OUT', 'sum'), 'Jumlah Batch': ('NO_BATCH', 'nunique')}).reset_index()
+
+    if df_oee is None or df_oee.empty:
+        return hasil
+    o = df_oee.copy()
+    o['KELOMPOK'] = o['NAMA_MESIN'].map(kelompok_proses)
+    o = o[o['KELOMPOK'].isin(GR)].copy()
+    if o.empty:
+        return hasil
+
+    o['TGL'] = pd.to_datetime(o['TIMESTAMP'], errors='coerce').dt.normalize()
+    o['OUT'] = pd.to_numeric(o['CAPAIN_PRODUKSI_PCS'], errors='coerce').fillna(0)
+    o['REJ'] = pd.to_numeric(o.get('KEMAS_RUSAK_PRODUKSI', 0), errors='coerce').fillna(0)
+    o['MENIT'] = pd.to_numeric(o.get('Durasi Bersih', 0), errors='coerce').fillna(0)
+    o['MP'] = pd.to_numeric(o.get('JUMLAH_MAN_POWER', 0), errors='coerce').fillna(0)
+    o['MESIN_KEY'] = [_label_mesin(a, b) for a, b in zip(o['NAMA_MESIN'], o.get('NO_MESIN_LINE', pd.Series('', index=o.index)))]
+    o['SUB'] = o.apply(get_real_subbrand, axis=1)
+    o['JAM'] = o['MENIT'] / 60.0
+    o['JAM_ORANG'] = o['JAM'] * o['MP']
+    o['PCS_JAM_ORANG'] = np.where(o['JAM_ORANG'] > 0, o['OUT'] / o['JAM_ORANG'].replace(0, np.nan), np.nan)
+    o['OUT_JAM'] = np.where(o['JAM'] > 0, o['OUT'] / o['JAM'].replace(0, np.nan), np.nan)
+
+    # --- target & performance (hanya packing mesin, hanya baris yang punya target asli)
+    lookup = build_target_dict(df_target)
+    tgt, sumber, perf = [], [], []
+    for r in o.itertuples(index=False):
+        if r.KELOMPOK == 'Packing Mesin' and lookup:
+            t, sm = get_target_info(r.SUB, r.NAMA_MESIN, r.NO_MESIN_LINE if hasattr(r, 'NO_MESIN_LINE') else '', lookup)
+            # Target "Umum" per subbrand adalah kecepatan Filling/Press, bukan kapasitas Blister/Conveyer/Sealer.
+            # Hanya target yang khusus jenis mesin (atau mesin & line) yang dipakai.
+            if sm not in ('Jenis Mesin', 'Mesin & Line'):
+                t, sm = np.nan, 'Belum ada target khusus mesin'
+        elif r.KELOMPOK == 'Packing Mesin':
+            t, sm = np.nan, 'Belum ada target khusus mesin'
+        else:
+            t, sm = np.nan, '-'
+        tgt.append(t)
+        sumber.append(sm)
+        perf.append(min(r.OUT_JAM / t, 1.0) * 100 if (not pd.isna(t) and t > 0 and not pd.isna(r.OUT_JAM)) else np.nan)
+    o['TARGET'], o['SUMBER_TARGET'], o['PERF'] = tgt, sumber, perf
+
+    det = pd.DataFrame({
+        'Tanggal': o['TGL'].dt.strftime('%Y-%m-%d'), 'No Batch': o['NO_BATCH'].astype(str).str.strip(), 'Subbrand': o['SUB'],
+        'Kelompok': o['KELOMPOK'], 'Mesin': o['MESIN_KEY'], 'Output (Pcs)': o['OUT'], 'Reject Kemasan (OEE)': o['REJ'],
+        'Durasi (Menit)': o['MENIT'], 'Man Power': o['MP'], 'Pcs per Jam-Orang': o['PCS_JAM_ORANG'], 'Output per Jam': o['OUT_JAM'],
+        'Target per Jam': o['TARGET'], 'Sumber Target': o['SUMBER_TARGET'], 'Performance': o['PERF'],
+    }).sort_values(['Tanggal', 'Mesin'], ascending=[False, True]).reset_index(drop=True)
+    hasil['detail'] = det
+    hasil['harian'] = o.groupby([o['TGL'].dt.strftime('%Y-%m-%d').rename('Tanggal'), 'KELOMPOK'])['OUT'].sum().rename('Output (Pcs)').reset_index().rename(columns={'KELOMPOK': 'Kelompok'})
+    hasil['per_mesin'] = o.groupby(['KELOMPOK', 'MESIN_KEY']).agg(**{'Output (Pcs)': ('OUT', 'sum'), 'Reject Kemasan (OEE)': ('REJ', 'sum'), 'Durasi (Jam)': ('JAM', 'sum')}).reset_index().rename(columns={'KELOMPOK': 'Kelompok', 'MESIN_KEY': 'Mesin'})
+
+    def _skor(g):
+        x = o[o['KELOMPOK'] == g]
+        if x.empty:
+            return None
+        out = float(x['OUT'].sum())
+        rej_q, rep_q = qc_sum[g]
+        mutu = out / (out + rej_q + rep_q) * 100 if (out + rej_q + rep_q) > 0 else np.nan
+        d = {'output': out, 'reject_kemas': float(x['REJ'].sum()), 'qc_reject': rej_q, 'qc_reproses': rep_q, 'quality': mutu,
+             'jumlah_batch': int(x['NO_BATCH'].map(kunci_batch).nunique()), 'jumlah_mesin': int(x['MESIN_KEY'].nunique())}
+        ok = x['JAM_ORANG'] > 0
+        d['pcs_jam_orang'] = float(x.loc[ok, 'OUT'].sum() / x.loc[ok, 'JAM_ORANG'].sum()) if ok.any() else np.nan
+        d['man_power_rata2'] = float(x.loc[x['MP'] > 0, 'MP'].mean()) if (x['MP'] > 0).any() else np.nan
+        okj = x['JAM'] > 0
+        d['output_per_jam'] = float(x.loc[okj, 'OUT'].sum() / x.loc[okj, 'JAM'].sum()) if okj.any() else np.nan
+        if g == 'Packing Mesin':
+            ada_t = x['PERF'].notna()
+            d['cakupan_target'] = float(ada_t.mean())
+            d['performance'] = float(x.loc[ada_t, 'PERF'].mean()) if ada_t.any() else None
+            d['availability'] = 100.0 if ada_t.any() else None
+            d['oee'] = (mutu * d['performance'] / 100.0) if (ada_t.any() and not pd.isna(mutu)) else None
+        return d
+    hasil['manual'] = _skor('Packing Manual')
+    hasil['mesin'] = _skor('Packing Mesin')
+    return hasil
