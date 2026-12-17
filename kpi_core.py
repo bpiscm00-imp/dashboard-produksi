@@ -311,9 +311,16 @@ def kunci_batch(x):
 
 
 def _modus_teks(seri, abaikan=('', '-', 'NAN', 'NONE')):
-    v = seri.astype(str).str.strip()
-    v = v[~v.str.upper().isin(abaikan)]
-    return v.mode().iloc[0] if len(v) else '-'
+    """Nilai teks yang paling sering muncul (seri -> abjad terkecil). Murni Python agar cepat pada ribuan grup."""
+    nilai = [str(x).strip() for x in seri]
+    nilai = [x for x in nilai if x.upper() not in abaikan]
+    if not nilai:
+        return '-'
+    hitung = {}
+    for x in nilai:
+        hitung[x] = hitung.get(x, 0) + 1
+    tertinggi = max(hitung.values())
+    return sorted(k for k, v in hitung.items() if v == tertinggi)[0]
 
 
 def _status_periode(mulai, terakhir, p0, p1):
@@ -724,3 +731,267 @@ def hitung_packing(df_oee, df_qc, df_sic, df_target):
     hasil['manual'] = _skor('Packing Manual')
     hasil['mesin'] = _skor('Packing Mesin')
     return hasil
+
+
+# ==========================================
+# WIP TRACKING PER BATCH: Pre-Filling -> Filling/Press -> Packing
+# ==========================================
+CUTOFF_MENIT = 6 * 60 + 15      # batas hari kerja 06:15 (sama dengan engine compliance)
+
+
+def tahap_proses(nama_mesin):
+    """Tahap WIP dari NAMA_MESIN: 'Pre-Filling' (Mixing/TR/Hammer), 'Filling/Press', 'Packing'. Timbang & lainnya -> None."""
+    g = kelompok_proses(nama_mesin)
+    if g in ('Mixing', 'TR', 'Hammer'):
+        return 'Pre-Filling'
+    if g in ('Packing Manual', 'Packing Mesin'):
+        return 'Packing'
+    n = str(nama_mesin).strip().upper()
+    if 'FILLING' in n or n.startswith('PRESS'):
+        return 'Filling/Press'
+    return None
+
+
+def format_lead_time(jam):
+    """
+    Durasi (jam, float) -> teks: <1 jam = menit ('35m'); 1-24 jam = '5j 20m'; >=24 jam = '2 hari 4 jam'.
+    Nilai negatif (tahap berikut mulai sebelum tahap sebelumnya selesai) = 'Paralel'. NaN = '-'.
+    """
+    if jam is None or pd.isna(jam):
+        return '-'
+    if jam < 0:
+        return 'Paralel'
+    menit = int(round(jam * 60))
+    if menit < 60:
+        return f"{menit}m"
+    if menit < 24 * 60:
+        j, m = divmod(menit, 60)
+        return f"{j}j {m}m" if m else f"{j}j"
+    hari, sisa = divmod(menit, 24 * 60)
+    j = int(sisa / 60.0 + 0.5)
+    if j == 24:
+        hari, j = hari + 1, 0
+    return f"{hari} hari {j} jam" if j else f"{hari} hari"
+
+
+def format_jeda_hari(v):
+    """Jeda antar hari proses (hari tanpa aktivitas): NaN='-' (hanya 1 hari), 0='Berurutan', n='n hari'."""
+    if v is None or pd.isna(v):
+        return '-'
+    return 'Berurutan' if int(v) == 0 else f"{int(v)} hari"
+
+
+def _siapkan_event_wip(df, sumber):
+    """Ubah log OEE / SIC menjadi daftar event per mesin dengan TS_START, TS_END, PCS."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    d = df.copy()
+    d['TAHAP'] = d['NAMA_MESIN'].map(tahap_proses)
+    d = d[d['TAHAP'].notna()].copy()
+    if d.empty:
+        return pd.DataFrame()
+    d['GRUP'] = d['NAMA_MESIN'].map(kelompok_proses)
+    d['BATCH_KEY'] = d['NO_BATCH'].map(kunci_batch)
+    d['TS_END'] = pd.to_datetime(d['TIMESTAMP'], errors='coerce')
+    d = d[d['TS_END'].notna()].copy()
+    nama = d['NAMA_MESIN'].astype(str).str.strip()
+    nama = nama.where(d['GRUP'] != 'Packing Manual', 'Packing Line')      # 'Line Packing' = 'Packing Line'
+    d['NAMA'] = nama
+    line = d['NO_MESIN_LINE'] if 'NO_MESIN_LINE' in d.columns else pd.Series('', index=d.index)
+    d['MESIN_KEY'] = [_label_mesin(a, b) for a, b in zip(d['NAMA'], line)]
+    if sumber == 'OEE':
+        men = pd.to_numeric(d['Durasi Bersih'], errors='coerce').fillna(0) if 'Durasi Bersih' in d.columns else pd.Series(0, index=d.index)
+        men = men.clip(lower=0, upper=1440)
+        d['TS_START'] = d['TS_END'] - pd.to_timedelta(men, unit='m')      # OEE diisi di akhir proses -> jam mulai diperkirakan
+        d['PCS'] = pd.to_numeric(d['CAPAIN_PRODUKSI_PCS'], errors='coerce').fillna(0)
+        d['SUB'] = d.apply(get_real_subbrand, axis=1)
+    else:
+        d['TS_START'] = d['TS_END']
+        d['PCS'] = pd.to_numeric(d['OUTPUT_PCS'], errors='coerce').fillna(0)
+        d['SUB'] = d['SUBBRAND'].astype(str).str.strip() if 'SUBBRAND' in d.columns else '-'
+    d['SUMBER'] = sumber
+    d['HARI_KERJA'] = (d['TS_START'] - pd.Timedelta(minutes=CUTOFF_MENIT)).dt.normalize()
+    return d[['BATCH_KEY', 'NO_BATCH', 'TAHAP', 'GRUP', 'NAMA', 'MESIN_KEY', 'TS_START', 'TS_END', 'PCS', 'SUB', 'SUMBER', 'HARI_KERJA']]
+
+
+def _tandai_pcs_hitung(ev):
+    """
+    Pcs yang dihitung: OEE = angka resmi. SIC hanya dihitung bila terjadi SETELAH entri OEE terakhir mesin tsb
+    (run yang masih berjalan / OEE belum diisi). Dengan begitu pcs tidak terhitung dobel (SIC dan OEE mencatat produksi yang sama).
+    Sealer/Kartoning (tanpa form OEE) tidak ikut menjumlahkan pcs agar tidak dobel dengan Blister/Conveyer.
+    """
+    ev = ev.copy()
+    ev['BERJALAN'] = False
+    ev['PCS_HITUNG'] = 0.0
+    if ev.empty:
+        return ev
+    last_oee = ev[ev['SUMBER'] == 'OEE'].groupby(['BATCH_KEY', 'MESIN_KEY'])['TS_END'].max().rename('LAST_OEE')
+    ev = ev.merge(last_oee, on=['BATCH_KEY', 'MESIN_KEY'], how='left')
+    sic = ev['SUMBER'] == 'SIC'
+    ev.loc[sic, 'BERJALAN'] = ev.loc[sic, 'LAST_OEE'].isna() | (ev.loc[sic, 'TS_END'] > ev.loc[sic, 'LAST_OEE'])
+    tanpa_oee = ev['NAMA'].str.upper().str.contains('SEALER|KARTONING', regex=True)
+    ok = ((ev['SUMBER'] == 'OEE') | ev['BERJALAN']) & ~tanpa_oee
+    ev.loc[ok, 'PCS_HITUNG'] = ev.loc[ok, 'PCS']
+    return ev.drop(columns=['LAST_OEE'])
+
+
+def _label_sumber_pcs(pcs_oee, pcs_sic_berjalan):
+    if pcs_sic_berjalan > 0 and pcs_oee > 0:
+        return 'OEE + SIC berjalan'
+    if pcs_sic_berjalan > 0:
+        return 'SIC (OEE belum ada)'
+    return 'OEE'
+
+
+KOLOM_WIP = [
+    'No Batch', 'Subbrand', 'Tahap Terakhir',
+    'Pre-Filling: Proses', 'Pre-Filling: Mulai', 'Pre-Filling: Selesai', 'Pre-Filling: Durasi', 'Pre-Filling: Bobot (Kg)',
+    'Tunggu ke Filling/Press',
+    'Filling/Press: Mulai', 'Filling/Press: Selesai', 'Filling/Press: Durasi', 'Filling/Press: Hari Proses',
+    'Filling/Press: Jeda Terpanjang', 'Filling/Press: Pcs',
+    'Tunggu ke Packing',
+    'Packing: Mulai', 'Packing: Selesai', 'Packing: Durasi', 'Packing: Pcs',
+    'Selisih FP vs Packing (Pcs)', 'Total Lead Time', 'Sumber Pcs',
+]
+
+
+def hitung_wip_batch(df_oee, df_sic, df_qc=None):
+    """
+    WIP per batch: Pre-Filling (Mixing/TR/Hammer, Kg) -> Filling/Press (Pcs) -> Packing (Pcs).
+    Data harus RIWAYAT penuh batch (bukan hanya periode). Return (df_wip, df_fp_entri, df_timeline).
+    Lead time dalam JAM (float) agar bisa diurutkan; tampilan diformat oleh format_lead_time / format_jeda_hari.
+    """
+    kosong = (pd.DataFrame(columns=KOLOM_WIP + ['_batch_key', '_mulai_awal']),
+              pd.DataFrame(columns=['_batch_key', 'Tanggal Kerja', 'Mesin', 'Mulai', 'Selesai', 'Pcs OEE', 'Pcs SIC Berjalan', 'Pcs', 'Pcs Kumulatif', 'Sumber', 'Jeda (Hari)']),
+              pd.DataFrame(columns=['_batch_key', 'Tahap', 'Label', 'Mulai', 'Selesai', 'Pcs']))
+    ev = pd.concat([_siapkan_event_wip(df_oee, 'OEE'), _siapkan_event_wip(df_sic, 'SIC')], ignore_index=True)
+    if ev.empty:
+        return kosong
+    ev = _tandai_pcs_hitung(ev)
+
+    # ---------- Bobot Kg Pre-Filling (Mixing > TR > Hammer; satu nilai per batch, bukan penjumlahan antar proses)
+    bobot = {}
+    runs, _ = hitung_prefilling_runs(df_oee, df_sic, None)
+    if runs is not None and not runs.empty:
+        for g in ('Mixing', 'TR', 'Hammer'):
+            r = runs[(runs['Proses'] == g) & runs['_kg'].notna()]
+            for bk, kg in zip(r['_batch_key'], r['_kg']):
+                bobot.setdefault(bk, (kg, g))
+    pre_sic = ev[(ev['TAHAP'] == 'Pre-Filling') & (ev['SUMBER'] == 'SIC')]
+    for (bk, g), x in pre_sic.groupby(['BATCH_KEY', 'GRUP']):          # cadangan: batch yang baru berjalan (OEE belum ada)
+        if bk in bobot:
+            continue
+        v = _modus_positif(x['PCS'])
+        if pd.isna(v):
+            v = nominal_kg_mesin(x['MESIN_KEY'].iloc[0])
+        if not pd.isna(v):
+            bobot[bk] = (float(v), g)
+
+    # ---------- Agregat per batch & tahap
+    agg = ev.groupby(['BATCH_KEY', 'TAHAP']).agg(
+        mulai=('TS_START', 'min'), selesai=('TS_END', 'max'), hari=('HARI_KERJA', 'nunique')).reset_index()
+    stage = {(r.BATCH_KEY, r.TAHAP): r for r in agg.itertuples(index=False)}
+    ev['PCS_OEE'] = np.where(ev['SUMBER'] == 'OEE', ev['PCS_HITUNG'], 0.0)
+    ev['PCS_SIC'] = np.where(ev['SUMBER'] == 'SIC', ev['PCS_HITUNG'], 0.0)
+    pcs_t = ev.groupby(['BATCH_KEY', 'TAHAP'])[['PCS_OEE', 'PCS_SIC']].sum().rename(columns={'PCS_OEE': 'oee', 'PCS_SIC': 'sic'}).to_dict('index')
+    pre_proses = {}
+    gp = ev[ev['TAHAP'] == 'Pre-Filling'].groupby(['BATCH_KEY', 'GRUP'])['TS_START'].min().reset_index().sort_values('TS_START')
+    for bk, x in gp.groupby('BATCH_KEY'):
+        pre_proses[bk] = ' → '.join(x['GRUP'])
+
+    # ---------- Subbrand: OEE Filling/Press, lalu Packing, lalu Pre-Filling; cadangan SIC
+    sub_oee = ev[ev['SUMBER'] == 'OEE'].groupby(['BATCH_KEY', 'TAHAP'])['SUB'].agg(_modus_teks).to_dict()
+    sub_sic = ev[ev['SUMBER'] == 'SIC'].groupby('BATCH_KEY')['SUB'].agg(_modus_teks).to_dict()
+
+    def _sub(bk):
+        for tahap in ('Filling/Press', 'Packing', 'Pre-Filling'):
+            m = sub_oee.get((bk, tahap), '-')
+            if m != '-':
+                return m
+        return sub_sic.get(bk, '-')
+
+    ev_idx = {bk: g for bk, g in ev.groupby('BATCH_KEY')}
+    jam = lambda a, b: (b - a).total_seconds() / 3600.0
+    baris = []
+    for bk, g in ev_idx.items():
+        no_batch = _modus_teks(g['NO_BATCH'])
+        st_pre, st_fp, st_pk = stage.get((bk, 'Pre-Filling')), stage.get((bk, 'Filling/Press')), stage.get((bk, 'Packing'))
+        pc_fp = pcs_t.get((bk, 'Filling/Press'), {'oee': 0.0, 'sic': 0.0})
+        pc_pk = pcs_t.get((bk, 'Packing'), {'oee': 0.0, 'sic': 0.0})
+        pcs_fp, pcs_pk = pc_fp['oee'] + pc_fp['sic'], pc_pk['oee'] + pc_pk['sic']
+
+        # jeda terpanjang antar hari proses Filling/Press (hari tanpa aktivitas)
+        jeda = np.nan
+        if st_fp is not None:
+            hari = sorted(g[g['TAHAP'] == 'Filling/Press']['HARI_KERJA'].unique())
+            if len(hari) > 1:
+                jeda = max((b - a).days - 1 for a, b in zip(hari, hari[1:]))
+
+        semua_mulai = [x.mulai for x in (st_pre, st_fp, st_pk) if x is not None]
+        semua_selesai = [x.selesai for x in (st_pre, st_fp, st_pk) if x is not None]
+        tahap_terakhir = 'Packing' if st_pk is not None else ('Filling/Press' if st_fp is not None else 'Pre-Filling')
+        sumber = []
+        if st_fp is not None:
+            sumber.append('FP ' + _label_sumber_pcs(pc_fp['oee'], pc_fp['sic']))
+        if st_pk is not None:
+            sumber.append('Packing ' + _label_sumber_pcs(pc_pk['oee'], pc_pk['sic']))
+        kg = bobot.get(bk, (np.nan, ''))[0]
+
+        baris.append({
+            'No Batch': no_batch, 'Subbrand': _sub(bk), 'Tahap Terakhir': tahap_terakhir,
+            'Pre-Filling: Proses': pre_proses.get(bk, '-'),
+            'Pre-Filling: Mulai': st_pre.mulai if st_pre is not None else pd.NaT,
+            'Pre-Filling: Selesai': st_pre.selesai if st_pre is not None else pd.NaT,
+            'Pre-Filling: Durasi': jam(st_pre.mulai, st_pre.selesai) if st_pre is not None else np.nan,
+            'Pre-Filling: Bobot (Kg)': kg,
+            'Tunggu ke Filling/Press': jam(st_pre.selesai, st_fp.mulai) if (st_pre is not None and st_fp is not None) else np.nan,
+            'Filling/Press: Mulai': st_fp.mulai if st_fp is not None else pd.NaT,
+            'Filling/Press: Selesai': st_fp.selesai if st_fp is not None else pd.NaT,
+            'Filling/Press: Durasi': jam(st_fp.mulai, st_fp.selesai) if st_fp is not None else np.nan,
+            'Filling/Press: Hari Proses': st_fp.hari if st_fp is not None else np.nan,
+            'Filling/Press: Jeda Terpanjang': jeda,
+            'Filling/Press: Pcs': pcs_fp if st_fp is not None else np.nan,
+            'Tunggu ke Packing': jam(st_fp.selesai, st_pk.mulai) if (st_fp is not None and st_pk is not None) else np.nan,
+            'Packing: Mulai': st_pk.mulai if st_pk is not None else pd.NaT,
+            'Packing: Selesai': st_pk.selesai if st_pk is not None else pd.NaT,
+            'Packing: Durasi': jam(st_pk.mulai, st_pk.selesai) if st_pk is not None else np.nan,
+            'Packing: Pcs': pcs_pk if st_pk is not None else np.nan,
+            'Selisih FP vs Packing (Pcs)': (pcs_fp - pcs_pk) if st_fp is not None else np.nan,
+            'Total Lead Time': jam(min(semua_mulai), max(semua_selesai)),
+            'Sumber Pcs': '; '.join(sumber) if sumber else '-',
+            '_batch_key': bk, '_mulai_awal': min(semua_mulai),
+        })
+    df_wip = pd.DataFrame(baris).sort_values('_mulai_awal', ascending=False).reset_index(drop=True)
+
+    # ---------- Detail entri Filling/Press (hybrid: drill-down per batch)
+    fp = ev[ev['TAHAP'] == 'Filling/Press']
+    if fp.empty:
+        df_fp = kosong[1]
+    else:
+        df_fp = fp.groupby(['BATCH_KEY', 'HARI_KERJA', 'MESIN_KEY']).agg(
+            Mulai=('TS_START', 'min'), Selesai=('TS_END', 'max'),
+            **{'Pcs OEE': ('PCS_OEE', 'sum'), 'Pcs SIC Berjalan': ('PCS_SIC', 'sum')}).reset_index()
+        df_fp['Pcs'] = df_fp['Pcs OEE'] + df_fp['Pcs SIC Berjalan']
+        df_fp['Sumber'] = [_label_sumber_pcs(a, b) for a, b in zip(df_fp['Pcs OEE'], df_fp['Pcs SIC Berjalan'])]
+        df_fp = df_fp.sort_values(['BATCH_KEY', 'Mulai', 'MESIN_KEY']).reset_index(drop=True)
+        df_fp['Pcs Kumulatif'] = df_fp.groupby('BATCH_KEY')['Pcs'].cumsum()
+        prev_hari = df_fp.groupby('BATCH_KEY')['HARI_KERJA'].shift()
+        beda = (df_fp['HARI_KERJA'] - prev_hari).dt.days
+        df_fp['Jeda (Hari)'] = np.where(beda > 0, beda - 1, np.nan)       # hanya di entri pertama pada hari baru
+        df_fp = df_fp.rename(columns={'BATCH_KEY': '_batch_key', 'HARI_KERJA': 'Tanggal Kerja', 'MESIN_KEY': 'Mesin'})
+
+    # ---------- Timeline (Pre-Filling per proses, Filling/Press & Packing per hari kerja)
+    partes = []
+    pf = ev[ev['TAHAP'] == 'Pre-Filling'].groupby(['BATCH_KEY', 'GRUP']).agg(Mulai=('TS_START', 'min'), Selesai=('TS_END', 'max')).reset_index()
+    if not pf.empty:
+        partes.append(pd.DataFrame({'_batch_key': pf['BATCH_KEY'], 'Tahap': 'Pre-Filling', 'Label': pf['GRUP'],
+                                    'Mulai': pf['Mulai'], 'Selesai': pf['Selesai'], 'Pcs': np.nan}))
+    for tahap in ('Filling/Press', 'Packing'):
+        x = ev[ev['TAHAP'] == tahap].groupby(['BATCH_KEY', 'HARI_KERJA']).agg(
+            Mulai=('TS_START', 'min'), Selesai=('TS_END', 'max'), Pcs=('PCS_HITUNG', 'sum')).reset_index()
+        if not x.empty:
+            partes.append(pd.DataFrame({'_batch_key': x['BATCH_KEY'], 'Tahap': tahap,
+                                        'Label': [f"{tahap} {h.strftime('%d/%m')}" for h in x['HARI_KERJA']],
+                                        'Mulai': x['Mulai'], 'Selesai': x['Selesai'], 'Pcs': x['Pcs']}))
+    df_tl = pd.concat(partes, ignore_index=True) if partes else kosong[2]
+    return df_wip, df_fp, df_tl
