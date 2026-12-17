@@ -26,6 +26,7 @@ from kpi_core import (
     calc_gross_per_jam, hitung_konteks_oee, hitung_komponen_oee_per_line,
     kunci_batch, hitung_ringkasan_batch, KOLOM_RINGKASAN_BATCH,
     kelompok_proses, hitung_prefilling_runs, filter_runs_periode, skor_prefilling, hitung_packing,
+    tahap_proses, hitung_wip_batch, format_lead_time, format_jeda_hari, KOLOM_WIP,
 )
 
 st.set_page_config(page_title="Dashboard Produksi & Kepatuhan", layout="wide")
@@ -211,6 +212,20 @@ def load_prefilling_runs(batch_keys):
     r_qc = conn.query(SQL_QC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
     c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
     return hitung_prefilling_runs(c_oee, c_sic, c_qc)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_wip_batch(batch_keys):
+    """Riwayat penuh batch (OEE + SIC) untuk tabel WIP: Pre-Filling -> Filling/Press -> Packing."""
+    keys = list(batch_keys)
+    if not keys:
+        return hitung_wip_batch(pd.DataFrame(), pd.DataFrame(), None)
+    params = {"keys": keys}
+    r_oee = conn.query(SQL_OEE_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    r_sic = conn.query(SQL_SIC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    r_qc = conn.query(SQL_QC_TMPL.format(where=SQL_WHERE_BATCH), params=params, ttl=300)
+    c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
+    return hitung_wip_batch(c_oee, c_sic, None)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1280,63 +1295,159 @@ try:
             st.info("Tidak ada data jenis mesin yang terdeteksi.")
 
         st.markdown("---")
-        col_wip1, col_wip2 = st.columns([3, 2])
+        # ==========================================
+        # TABEL WIP PER BATCH: PRE-FILLING -> FILLING/PRESS -> PACKING
+        # ==========================================
+        st.markdown("### 📋 Tabel WIP Operasional (Tracking Batch)")
+        st.caption(
+            "Satu baris = satu batch, dihitung dari **riwayat penuh batch** (rentang sidebar hanya menentukan batch mana yang tampil: yang beraktivitas pada periode). "
+            "**Mulai/Selesai** = log pertama/terakhir tahap itu (jam mulai OEE diperkirakan dari jam input dikurangi durasi bersih). "
+            "**Tunggu** = Mulai tahap berikut − Selesai tahap sebelumnya (**Paralel** bila tumpang tindih). "
+            "**Pcs memakai OEE**; SIC hanya ditambahkan untuk run yang masih berjalan (setelah entri OEE terakhir), sehingga tidak dobel. "
+            "Bobot Kg: Mixing → TR → Hammer (satu nilai per batch). Sealer/Kartoning tidak menjumlahkan pcs."
+        )
+        _keys_wip = set()
+        for _df_w in (df_oee, df_sic):
+            if _df_w is not None and not _df_w.empty:
+                _m = _df_w['NAMA_MESIN'].map(tahap_proses).notna()
+                _keys_wip |= {kunci_batch(x) for x in _df_w.loc[_m, 'NO_BATCH'].dropna()}
+        df_wip, df_wip_fp, df_wip_tl = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        if _keys_wip:
+            try:
+                with st.spinner("Memuat riwayat batch untuk tabel WIP..."):
+                    df_wip, df_wip_fp, df_wip_tl = load_wip_batch(tuple(sorted(_keys_wip)))
+            except Exception as e_wip:
+                st.error(f"Gagal memuat tabel WIP: {e_wip}")
 
-        with col_wip1:
-            st.markdown("### 📋 Tabel WIP Operasional (Tracking Batch)")
-            df_wip_res = cached_get_wip_operational(df_sic, df_oee)
-            
-            if not df_wip_res.empty:
-                df_wip_res = df_wip_res.reset_index(drop=True)
-                def highlight_selisih(val):
-                    if isinstance(val, (int, float)) and val > 0:
-                        return 'background-color: #5c2c16; color: #ffcc80;'
-                    elif isinstance(val, (int, float)) and val < 0:
-                        return 'background-color: #4a1212; color: #ef9a9a;'
+        if df_wip is None or df_wip.empty:
+            st.info("Data WIP Operasional tidak ditemukan pada periode ini.")
+        else:
+            wf1, wf2, wf3 = st.columns([1, 2, 1])
+            with wf1:
+                pilih_tahap_wip = st.multiselect("Tahap Terakhir:", ["Pre-Filling", "Filling/Press", "Packing"], default=["Pre-Filling", "Filling/Press", "Packing"], key="wip_filter_tahap")
+            with wf2:
+                opsi_sb_wip = sorted(df_wip[df_wip['Tahap Terakhir'].isin(pilih_tahap_wip)]['Subbrand'].dropna().unique().tolist())
+                if "wip_filter_subbrand" in st.session_state:
+                    st.session_state["wip_filter_subbrand"] = [x for x in st.session_state["wip_filter_subbrand"] if x in opsi_sb_wip]
+                pilih_sb_wip = st.multiselect("Subbrand (kosongkan = semua):", opsi_sb_wip, key="wip_filter_subbrand")
+            with wf3:
+                cari_batch_wip = st.text_input("Cari No Batch:", key="wip_cari_batch")
+
+            df_wip_view = df_wip[df_wip['Tahap Terakhir'].isin(pilih_tahap_wip)]
+            if pilih_sb_wip:
+                df_wip_view = df_wip_view[df_wip_view['Subbrand'].isin(pilih_sb_wip)]
+            if cari_batch_wip.strip():
+                df_wip_view = df_wip_view[df_wip_view['No Batch'].astype(str).str.contains(cari_batch_wip.strip(), case=False, regex=False)]
+            df_wip_view = df_wip_view.reset_index(drop=True)
+
+            mw1, mw2, mw3, mw4 = st.columns(4)
+            mw1.metric("Jumlah Batch", f"{len(df_wip_view):,}")
+            mw2.metric("Batch Filling/Press > 1 Hari Proses", f"{int((df_wip_view['Filling/Press: Hari Proses'] > 1).sum()):,}")
+            _med_tunggu = df_wip_view['Tunggu ke Filling/Press'].dropna()
+            mw3.metric("Median Tunggu ke Filling/Press", format_lead_time(_med_tunggu.median()) if len(_med_tunggu) else "-")
+            _med_lt = df_wip_view['Total Lead Time'].dropna()
+            mw4.metric("Median Total Lead Time", format_lead_time(_med_lt.median()) if len(_med_lt) else "-")
+
+            if df_wip_view.empty:
+                st.info("Tidak ada batch yang sesuai filter.")
+            else:
+                def _fmt_tgl(v):
+                    return "-" if pd.isna(v) else v.strftime('%d/%m/%Y %H:%M')
+
+                def _fmt_angka(desimal):
+                    return lambda v: "-" if pd.isna(v) else f"{v:,.{desimal}f}"
+
+                def highlight_selisih_wip(val):
+                    if isinstance(val, (int, float)) and not pd.isna(val):
+                        if val > 0:
+                            return 'background-color: #5c2c16; color: #ffcc80;'
+                        if val < 0:
+                            return 'background-color: #4a1212; color: #ef9a9a;'
                     return ''
 
-                styler_wip = df_wip_res.style
+                tampil_wip = df_wip_view[KOLOM_WIP]
+                fmt_wip = {
+                    'Pre-Filling: Mulai': _fmt_tgl, 'Pre-Filling: Selesai': _fmt_tgl,
+                    'Filling/Press: Mulai': _fmt_tgl, 'Filling/Press: Selesai': _fmt_tgl,
+                    'Packing: Mulai': _fmt_tgl, 'Packing: Selesai': _fmt_tgl,
+                    'Pre-Filling: Durasi': format_lead_time, 'Filling/Press: Durasi': format_lead_time, 'Packing: Durasi': format_lead_time,
+                    'Tunggu ke Filling/Press': format_lead_time, 'Tunggu ke Packing': format_lead_time, 'Total Lead Time': format_lead_time,
+                    'Filling/Press: Jeda Terpanjang': format_jeda_hari,
+                    'Pre-Filling: Bobot (Kg)': _fmt_angka(1), 'Filling/Press: Hari Proses': _fmt_angka(0),
+                    'Filling/Press: Pcs': _fmt_angka(0), 'Packing: Pcs': _fmt_angka(0), 'Selisih FP vs Packing (Pcs)': _fmt_angka(0),
+                }
+                styler_wip = tampil_wip.style.format(fmt_wip)
                 if hasattr(styler_wip, 'map'):
-                    styler_wip = styler_wip.map(highlight_selisih, subset=['Selisih (FP vs Packing) (Pcs)'])
+                    styler_wip = styler_wip.map(highlight_selisih_wip, subset=['Selisih FP vs Packing (Pcs)'])
                 else:
-                    styler_wip = styler_wip.applymap(highlight_selisih, subset=['Selisih (FP vs Packing) (Pcs)'])
+                    styler_wip = styler_wip.applymap(highlight_selisih_wip, subset=['Selisih FP vs Packing (Pcs)'])
+                st.dataframe(styler_wip, use_container_width=True, height=450)
+                st.caption("Selisih FP vs Packing: oranye = FP lebih besar dari Packing (belum dipacking); merah = Packing lebih besar dari FP (periksa input).")
 
-                st.dataframe(
-                    styler_wip.format({
-                        'Proses 1 - Mixing (Kg)': '{:,.2f} Kg',
-                        'Proses 2 - Filling/Press (Pcs)': '{:,.0f} Pcs',
-                        'Proses 3 - Packing (Pcs)': '{:,.0f} Pcs',
-                        'Selisih (FP vs Packing) (Pcs)': '{:,.0f} Pcs'
-                    }),
-                    use_container_width=True,
-                    height=450
-                )
+            # ---------- Tampilan detail (hybrid): linimasa Filling/Press per batch
+            st.markdown("#### 🔎 Linimasa Batch (Filling/Press dikerjakan beberapa kali)")
+            _fp_batches = df_wip[df_wip['Filling/Press: Hari Proses'].notna()].copy()
+            hanya_multi = st.checkbox("Hanya batch dengan Filling/Press lebih dari 1 hari proses", value=True, key="wip_hanya_multi")
+            if hanya_multi:
+                _fp_batches = _fp_batches[_fp_batches['Filling/Press: Hari Proses'] > 1]
+            if _fp_batches.empty:
+                st.info("Tidak ada batch yang memenuhi kriteria untuk ditampilkan linimasanya.")
             else:
-                st.info("Data WIP Operasional tidak ditemukan pada periode ini.")
+                _fp_batches = _fp_batches.sort_values('Filling/Press: Hari Proses', ascending=False)
+                _opsi = {f"{r['No Batch']} | {r['Subbrand']} | {int(r['Filling/Press: Hari Proses'])} hari proses": r['_batch_key'] for _, r in _fp_batches.iterrows()}
+                _pilih = st.selectbox("Pilih batch:", list(_opsi.keys()), key="wip_pilih_batch")
+                _bk = _opsi[_pilih]
+                _r = df_wip[df_wip['_batch_key'] == _bk].iloc[0]
+                lt1, lt2, lt3, lt4, lt5 = st.columns(5)
+                lt1.metric("Tunggu ke Filling/Press", format_lead_time(_r['Tunggu ke Filling/Press']))
+                lt2.metric("Hari Proses FP", f"{int(_r['Filling/Press: Hari Proses'])}")
+                lt3.metric("Jeda Terpanjang", format_jeda_hari(_r['Filling/Press: Jeda Terpanjang']))
+                lt4.metric("Pcs Filling/Press", "-" if pd.isna(_r['Filling/Press: Pcs']) else f"{_r['Filling/Press: Pcs']:,.0f}")
+                lt5.metric("Total Lead Time", format_lead_time(_r['Total Lead Time']))
 
-        with col_wip2:
-            st.markdown("### ⏱️ Age Mixing (Aging Ruahan Ke Filling)")
-            df_age_res = cached_get_age_mixing(df_sic, df_oee)
-            if not df_age_res.empty:
-                df_age_res = df_age_res.reset_index(drop=True)
-                def highlight_aging(val):
-                    if isinstance(val, (int, float)) and val > 24.0:
-                        return 'background-color: #7f1d1d; color: white;'
-                    return ''
-                
-                styler_age = df_age_res.style
-                if hasattr(styler_age, 'map'):
-                    styler_age = styler_age.map(highlight_aging, subset=['Umur Ruahan (Jam)'])
-                else:
-                    styler_age = styler_age.applymap(highlight_aging, subset=['Umur Ruahan (Jam)'])
+                _tl = df_wip_tl[df_wip_tl['_batch_key'] == _bk].copy()
+                if not _tl.empty:
+                    _tl['Selesai_gr'] = _tl.apply(lambda x: max(x['Selesai'], x['Mulai'] + pd.Timedelta(minutes=30)), axis=1)
+                    _urut = _tl.sort_values('Mulai')['Label'].tolist()
+                    fig_tl = px.timeline(_tl, x_start='Mulai', x_end='Selesai_gr', y='Label', color='Tahap',
+                                         color_discrete_map={'Pre-Filling': '#F28E2B', 'Filling/Press': '#2B7A8C', 'Packing': '#8E6BBF'},
+                                         category_orders={'Label': _urut}, hover_data={'Pcs': ':,.0f', 'Selesai_gr': False})
+                    fig_tl.update_yaxes(autorange="reversed", title=None)
+                    fig_tl.update_layout(xaxis_title=None, legend_title="Tahap", height=max(260, 55 * len(_tl) + 120))
+                    st.plotly_chart(fig_tl, use_container_width=True)
 
-                st.dataframe(
-                    styler_age,
-                    use_container_width=True, 
-                    height=450
-                )
+                _en = df_wip_fp[df_wip_fp['_batch_key'] == _bk].sort_values('Mulai')
+                if not _en.empty:
+                    _en_view = _en[['Tanggal Kerja', 'Mesin', 'Mulai', 'Selesai', 'Pcs', 'Pcs Kumulatif', 'Sumber', 'Jeda (Hari)']].reset_index(drop=True)
+                    _en_view['Tanggal Kerja'] = _en_view['Tanggal Kerja'].dt.strftime('%d/%m/%Y')
+                    st.dataframe(
+                        _en_view.style.format({'Mulai': _fmt_tgl, 'Selesai': _fmt_tgl, 'Pcs': _fmt_angka(0), 'Pcs Kumulatif': _fmt_angka(0), 'Jeda (Hari)': format_jeda_hari}),
+                        use_container_width=True)
+                    st.caption("Jeda (Hari) hanya terisi pada entri pertama di hari kerja baru: **Berurutan** = hari berikutnya langsung, selain itu = jumlah hari tanpa aktivitas.")
+
+        # ---------- Age Mixing (tidak berubah)
+        st.markdown("### ⏱️ Age Mixing (Aging Ruahan Ke Filling)")
+        df_age_res = cached_get_age_mixing(df_sic, df_oee)
+        if not df_age_res.empty:
+            df_age_res = df_age_res.reset_index(drop=True)
+            def highlight_aging(val):
+                if isinstance(val, (int, float)) and val > 24.0:
+                    return 'background-color: #7f1d1d; color: white;'
+                return ''
+
+            styler_age = df_age_res.style
+            if hasattr(styler_age, 'map'):
+                styler_age = styler_age.map(highlight_aging, subset=['Umur Ruahan (Jam)'])
             else:
-                st.info("Data Age Mixing tidak ditemukan pada periode ini.")
+                styler_age = styler_age.applymap(highlight_aging, subset=['Umur Ruahan (Jam)'])
+
+            st.dataframe(
+                styler_age,
+                use_container_width=True,
+                height=450
+            )
+        else:
+            st.info("Data Age Mixing tidak ditemukan pada periode ini.")
 
     # ==========================================
     # TAB PRE-FILLING: MIXING, TR, HAMMER (KG)
