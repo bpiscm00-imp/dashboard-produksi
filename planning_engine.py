@@ -156,6 +156,28 @@ def tanpa_nomor(baris):
     return [{k: b[k] for k in KOLOM_ISIAN} for b in baris]
 
 
+def label_baris(b):
+    return f"{b['mesin'] or 'Mesin belum dipilih'}, batch {b['no_batch'] or '-'}, {b['produk'] or 'produk belum diisi'}"
+
+
+def rencana_hilang(asli, baris):
+    """Rencana tersimpan (mesin + batch) yang tidak ada lagi pada isian baru, jadi akan hilang dari papan bila disimpan."""
+    sisa = [(b['mesin'], b['no_batch']) for b in baris]
+    hilang = []
+    for b in asli:
+        k = (b['mesin'], b['no_batch'])
+        if k in sisa:
+            sisa.remove(k)
+        else:
+            hilang.append(b)
+    return hilang
+
+
+def salin_ke_mesin(b, daftar_mesin):
+    """Baris baru untuk batch yang sama di mesin lain. Target & MP dikosongkan supaya dibagi planner, tidak terhitung dobel."""
+    return [{**{k: b[k] for k in KOLOM_ISIAN}, 'mesin': m, 'target': None, 'manpower': None} for m in daftar_mesin]
+
+
 _CSS_PAPAN = """<style>
 .pb-wrap{overflow-x:auto}
 .pb{border-collapse:collapse;min-width:1240px;width:100%;table-layout:fixed;font-size:14px;line-height:1.3}

@@ -14,8 +14,8 @@ import streamlit as st
 from sqlalchemy import text
 
 from planning_engine import (
-    SITE, PROSES_UOM, JAM_SHIFT, KOLOM_ISIAN, label_shift, format_angka,
-    siapkan_tabel, rapikan_baris, validasi, tanpa_nomor, html_papan,
+    SITE, PROSES_UOM, JAM_SHIFT, KOLOM_ISIAN, label_baris, label_shift, format_angka,
+    siapkan_tabel, rapikan_baris, rencana_hilang, salin_ke_mesin, validasi, tanpa_nomor, html_papan,
 )
 from kpi_core import CUTOFF_MENIT
 from plan_vs_aktual import GRACE_MENIT, hari_kerja_kini, hitung_evaluasi, rekap_evaluasi, evaluasi_periode
@@ -247,7 +247,24 @@ def _klik_batal(slot):
     st.session_state["plan_pesan"] = ("info", "Perubahan dibatalkan.")
 
 
-def _klik_simpan(conn, slot, baris, pic):
+def _minta_simpan(slot):
+    """Simpan dijalankan di _isi setelah tabel dibaca ulang, agar ketikan terakhir sebelum klik ikut tersimpan."""
+    st.session_state["plan_minta_simpan"] = slot
+
+
+def _tambah_mesin(slot, sumber):
+    ss = st.session_state
+    pilihan = ss.get("plan_mesin_lain") or []
+    b = sumber.get(ss.get("plan_baris_sumber"))
+    if not pilihan or b is None:
+        return
+    isi = tanpa_nomor(rapikan_baris(ss["plan_draf"][slot]["isi"], slot[1]))
+    _ganti_isi(slot, siapkan_tabel(isi + salin_ke_mesin(b, pilihan)))
+    ss["plan_mesin_lain"] = []
+    ss["plan_pesan"] = ("info", f"{len(pilihan)} baris ditambahkan untuk batch {b['no_batch'] or '-'}. Isi target dan MP tiap mesin, lalu simpan.")
+
+
+def _simpan(conn, slot, baris, pic):
     ss = st.session_state
     if not ss.get("plan_buka"):
         return
@@ -264,7 +281,7 @@ def _klik_simpan(conn, slot, baris, pic):
     muat_rencana_rentang.clear()
     cari_tanggal_sebelumnya.clear()
     _buang_draf(slot)
-    ss["plan_papan_tgl"] = slot[0]
+    ss["plan_papan_tujuan"] = slot[0]      # dipakai sebelum papan digambar pada putaran berikutnya
     nama = f"{slot[1]} shift {slot[2]}, {_tanggal_id(slot[0])}"
     ss["plan_pesan"] = ("success", f"{len(baris)} rencana {nama} tersimpan." if baris else f"Rencana {nama} dikosongkan.")
 
@@ -338,13 +355,28 @@ def _isi(conn, hari_ini):
     salah, ingat = validasi(baris, proses, shift, pic, set(mesin), lain)
     kosongkan = berubah and not baris
 
+    if ss.pop("plan_minta_simpan", None) == slot and berubah and not salah:
+        _simpan(conn, slot, baris, pic.strip())
+        try:
+            st.rerun(scope="fragment")
+        except st.errors.StreamlitAPIException:      # sedang memuat seluruh halaman, bukan hanya bagian planning
+            st.rerun()
+
     b1, b2, b3, _ = st.columns([1.3, 1.6, 1.3, 2])
     b1.button("Kosongkan rencana" if kosongkan else "Simpan rencana", type="primary", key="plan_simpan", disabled=not berubah or bool(salah),
-              on_click=_klik_simpan, args=(conn, slot, baris, pic.strip()), use_container_width=True)
+              on_click=_minta_simpan, args=(slot,), use_container_width=True)
     sumber = cari_tanggal_sebelumnya(conn, tgl, proses, shift)
     b2.button(f"Salin dari {_tanggal_id(sumber)}" if sumber else "Tidak ada rencana sebelumnya", key="plan_salin", disabled=sumber is None,
               on_click=_klik_salin, args=(conn, slot, sumber), use_container_width=True)
     b3.button("Batalkan perubahan", key="plan_batal", disabled=not berubah, on_click=_klik_batal, args=(slot,), use_container_width=True)
+
+    if not timbang and baris:
+        with st.popover("➕ Batch yang sama di mesin lain"):
+            sumber_baris = {b['_no']: b for b in baris}
+            st.selectbox("Baris yang disalin", list(sumber_baris), format_func=lambda n: f"Baris {n}: {label_baris(sumber_baris[n])}" if n in sumber_baris else str(n),
+                         key="plan_baris_sumber")
+            st.multiselect("Mesin tambahan", mesin, key="plan_mesin_lain", placeholder="Pilih satu atau beberapa mesin")
+            st.button("Tambahkan baris", key="plan_tambah_mesin", on_click=_tambah_mesin, args=(slot, sumber_baris))
 
     pesan = ss.pop("plan_pesan", None)
     if pesan:
@@ -352,6 +384,10 @@ def _isi(conn, hari_ini):
     if berubah:
         if kosongkan:
             st.warning("Semua baris dihapus. Klik **Kosongkan rencana** untuk menyimpan slot ini sebagai kosong.")
+        hilang = [] if kosongkan else rencana_hilang(rapikan_baris(draf["asli"], proses), baris)
+        if hilang:
+            st.warning("**Rencana tersimpan ini akan diganti dan hilang dari papan**\n" + "".join(f"\n- {label_baris(b)}" for b in hilang)
+                       + "\n\nKalau maksudnya menambah mesin, klik **Batalkan perubahan**, lalu pakai **Batch yang sama di mesin lain**.")
         if salah:
             st.error("**Lengkapi sebelum menyimpan**\n" + "".join(f"\n- {x}" for x in salah))
         if ingat:
@@ -360,7 +396,8 @@ def _isi(conn, hari_ini):
                  and tanpa_nomor(rapikan_baris(d["isi"], s[1])) != tanpa_nomor(rapikan_baris(d["asli"], s[1]))]
     if lain_draf:
         st.caption("Belum disimpan di: " + "; ".join(f"{p} shift {s} ({t:%d/%m})" for t, p, s in lain_draf))
-    st.caption("Tambah baris: klik baris kosong paling bawah. Hapus baris: centang di kiri tabel, lalu klik ikon tempat sampah.")
+    st.caption("Satu baris = satu kartu di papan. Mengubah baris yang sudah ada berarti mengganti rencananya. "
+               "Tambah baris: klik baris kosong paling bawah. Hapus baris: centang di kiri tabel, lalu klik ikon tempat sampah.")
     with st.expander("Produk belum ada di pilihan?"):
         st.text_input("Ketik nama produk lalu tekan Enter", key="plan_produk_baru", on_change=_tambah_produk, args=(slot,))
 
@@ -564,6 +601,9 @@ def tampilkan_planning(conn, muat_aktual):
     """Fragment: mengisi tabel tidak menghitung ulang tab lain. muat_aktual(awal, akhir) -> (df_aktual, sic_jalan)."""
     st.subheader("🗓️ Planning Produksi Harian")
     hari_ini = pd.Timestamp.now(tz="Asia/Jakarta").date()
+    tujuan = st.session_state.pop("plan_papan_tujuan", None)
+    if tujuan:
+        st.session_state["plan_papan_tgl"] = tujuan
     tab_papan, tab_isi, tab_eval = st.tabs(["Papan harian", "Isi rencana", "Evaluasi plan vs aktual"])
     for tab, isi in ((tab_papan, lambda: _papan(conn, hari_ini)), (tab_isi, lambda: _isi(conn, hari_ini)),
                      (tab_eval, lambda: _evaluasi(conn, muat_aktual))):
