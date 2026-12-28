@@ -28,7 +28,6 @@ from kpi_core import (
     kelompok_proses, hitung_prefilling_runs, filter_runs_periode, skor_prefilling, hitung_packing,
     tahap_proses, hitung_wip_batch, format_lead_time, format_jeda_hari, KOLOM_WIP,
 )
-from planning_ui import tampilkan_planning
 
 st.set_page_config(page_title="Dashboard Produksi & Kepatuhan", layout="wide")
 
@@ -469,8 +468,9 @@ try:
     df_oee_full = df_oee.copy()
 
     # TAB NAVIGATION
-    tab_plan, tab1, tab_pre, tab_pack, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-        "🗓️ Planning",
+    # Tab Planning TERSEMBUNYI secara default. Untuk menampilkan, isi di Streamlit Secrets: PLANNING_AKTIF = true
+    planning_aktif = st.secrets.get("PLANNING_AKTIF", False) is True
+    _tabs = st.tabs((["🗓️ Planning"] if planning_aktif else []) + [
         "📊 Proses Filling: Ringkasan & OEE",
         "🧪 Proses Pre-Filling (Kg)",
         "📦 Proses Packing (Pcs)",
@@ -480,12 +480,15 @@ try:
         "🏭 Monitoring Operasional & WIP",
         "📄 Report Harian (H-1)"
     ])
+    tab1, tab_pre, tab_pack, tab2, tab3, tab4, tab5, tab6 = _tabs[-8:]
 
     # ==========================================
     # TAB PLANNING: PAPAN HARIAN & ISI RENCANA
     # ==========================================
-    with tab_plan:
-        tampilkan_planning(conn)
+    if planning_aktif:
+        from planning_ui import tampilkan_planning
+        with _tabs[0]:
+            tampilkan_planning(conn)
 
     # ==========================================
     # TAB 1: RINGKASAN EKSEKUTIF & OEE
