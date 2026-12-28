@@ -16,6 +16,9 @@ from compliance_engine import (
     get_age_mixing as raw_get_age_mixing
 )
 from report_engine import generate_report, format_tanggal_id
+from status_mesin import (
+    AKTIF, JALAN, TIDAK_ADA, BATAS_AKTIF_MENIT, HARI_DAFTAR_MESIN, MIN_INPUT_DAFTAR, hitung_status_mesin, tabel_status, urutan_proses,
+)
 try:
     from compliance_engine import ENGINE_VERSION
 except ImportError:   # compliance_engine.py versi lama (belum punya penanda versi)
@@ -257,6 +260,32 @@ def load_aktual_plan(awal, akhir):
     return hitung_aktual(c_oee, c_sic, h_oee, h_sic)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def load_daftar_mesin():
+    """Mesin yang punya input beberapa hari terakhir, beserta input & batch terakhirnya (untuk mesin tanpa aktivitas hari ini)."""
+    tmpl = """
+        SELECT {nama} AS "NAMA", mesin_full AS "MESIN_FULL", no_mesin_line AS "NO_MESIN_LINE", count(*) AS "JUMLAH", max(timestamp) AS "TERAKHIR",
+               (array_agg(no_batch ORDER BY timestamp DESC) FILTER (WHERE btrim(coalesce(no_batch, '')) NOT IN ('', '-')))[1] AS "BATCH"
+        FROM {tabel} WHERE timestamp >= now() - make_interval(days => :hari) GROUP BY 1, 2, 3
+    """
+    bagian = [conn.query(tmpl.format(nama=n, tabel=t), params={"hari": HARI_DAFTAR_MESIN}, ttl=0)
+              for n, t in (('proses', 't_oee_logs'), ('nama_mesin', 't_sic_logs'))]
+    return pd.concat([b for b in bagian if not b.empty] or bagian[:1], ignore_index=True)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_status_mesin():
+    """Status mesin hari kerja berjalan. Dimuat terpisah dari filter tanggal sidebar. Return (df, hari kerja, jam dimuat WIB)."""
+    sekarang = pd.Timestamp.now(tz="Asia/Jakarta").tz_localize(None)
+    params = {"mulai": f"{(sekarang - pd.Timedelta(days=1)).date()} 00:00:00+07:00"}      # hari kerja dipilih di hitung_status_mesin
+    kolom = 'timestamp AS "TIMESTAMP", mesin_full AS "MESIN_FULL", no_mesin_line AS "NO_MESIN_LINE", no_batch AS "NO_BATCH"'
+    oee = conn.query(f'SELECT {kolom}, proses AS "NAMA", capain_produksi_pcs AS "OUTPUT", durasi_bersih_menit AS "DURASI", '
+                     'tanggal_produksi AS "TANGGAL_PRODUKSI" FROM t_oee_logs WHERE timestamp >= :mulai', params=params, ttl=0)
+    sic = conn.query(f'SELECT {kolom}, nama_mesin AS "NAMA", output_pcs AS "OUTPUT" FROM t_sic_logs WHERE timestamp >= :mulai', params=params, ttl=0)
+    df, hari = hitung_status_mesin(oee, sic, load_daftar_mesin(), sekarang)
+    return df, hari, sekarang
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def cached_get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date):
     return get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date)
@@ -447,6 +476,50 @@ def apply_column_filters(df, key_prefix):
         st.caption(f"Menampilkan {len(df_f):,} dari {len(df):,} baris")
 
     return df_f.reset_index(drop=True)
+
+@st.fragment
+def tampilkan_status_mesin():
+    """Status mesin hari ini. Fragment: mengganti filter Proses tidak memuat ulang tab lain."""
+    st.markdown("### Status mesin hari ini")
+    try:
+        df, hari, dimuat = load_status_mesin()
+    except Exception as e:
+        st.error(f"Gagal memuat status mesin: {e}")
+        return
+    k1, k2 = st.columns([3, 1.2], vertical_alignment="bottom")
+    k1.markdown(f"{format_tanggal_id(hari)}. **Data dimuat pukul {dimuat:%H:%M} WIB.**  \n"
+                "Hari kerja mulai 06:15, tidak mengikuti filter tanggal di samping.")
+    semua = "Semua proses"
+    pilih = k2.selectbox("Proses", [semua] + urutan_proses(df['Proses']), key="status_mesin_proses")
+    if pilih != semua:
+        df = df[df['Proses'] == pilih]
+    jam = f"{BATAS_AKTIF_MENIT / 60:g} jam".replace(".", ",")
+    jumlah = df['Status'].value_counts()
+    c1, c2, c3 = st.columns(3)
+    c1.metric("🟢 Aktif", f"{jumlah.get(AKTIF, 0)} mesin", help=f"Ada input SIC atau OEE dalam {jam} terakhir")
+    c2.metric("🟡 Jalan hari ini", f"{jumlah.get(JALAN, 0)} mesin", help=f"Ada input hari ini, tetapi sudah lebih dari {jam}")
+    c3.metric("⚪ Tidak ada aktivitas hari ini", f"{jumlah.get(TIDAK_ADA, 0)} mesin", help="Belum ada input pada hari kerja ini")
+
+    def daftar(status, kosong):
+        t = tabel_status(df, status)
+        if t.empty:
+            st.info(kosong)
+        else:
+            st.dataframe(t, use_container_width=True, hide_index=True, height=38 + 35 * len(t))
+
+    kiri, kanan = st.columns(2)
+    with kiri:
+        st.markdown(f"**🟢 Aktif:** input dalam {jam} terakhir")
+        daftar(AKTIF, f"Tidak ada mesin dengan input dalam {jam} terakhir.")
+    with kanan:
+        st.markdown(f"**🟡 Jalan hari ini:** input terakhir lebih dari {jam} lalu")
+        daftar(JALAN, "Tidak ada mesin pada kelompok ini.")
+        st.caption("Tidak ada input bisa berarti form belum diisi, bukan mesinnya berhenti. Pastikan ke lapangan sebelum menyimpulkan.")
+    with st.expander(f"⚪ Tidak ada aktivitas hari ini ({jumlah.get(TIDAK_ADA, 0)} mesin)"):
+        daftar(TIDAK_ADA, "Semua mesin punya input hari ini.")
+        st.caption(f"Mesin dengan minimal {MIN_INPUT_DAFTAR} input dalam {HARI_DAFTAR_MESIN} hari terakhir. "
+                   "Form pukul 06:15–07:30 untuk pekerjaan yang dimulai sebelum 06:15 dihitung hari sebelumnya.")
+
 
 # ==========================================
 # 5. EKSEKUSI TAMPILAN DASHBOARD
@@ -1215,122 +1288,9 @@ try:
     # TAB 5: MONITORING OPERASIONAL & WIP
     # ==========================================
     with tab5:
-        st.subheader("🏭 Monitoring Operasional Mesin & WIP (Sesuai Periode Filter)")
+        st.subheader("🏭 Monitoring Operasional Mesin & WIP")
         
-        st.markdown("### 📊 Status Operasional Line Mesin (Periode Filter)")
-        
-        raw_m_oee = df_oee_full['NAMA_MESIN'].dropna().astype(str).str.strip().str.title().unique() if not df_oee_full.empty else []
-        raw_m_sic = df_sic_full['NAMA_MESIN'].dropna().astype(str).str.strip().str.title().unique() if not df_sic_full.empty else []
-        
-        all_raw_machines = set(raw_m_oee).union(set(raw_m_sic))
-        
-        list_kategori_mesin = sorted([
-            m for m in all_raw_machines 
-            if m and not m.replace('.', '').isdigit() and len(m) > 2 and m.upper() not in ['NAN', 'NONE', 'UNKNOWN', '']
-        ])
-
-        if list_kategori_mesin:
-            pilih_kat_mesin = st.selectbox("🔍 Pilih Jenis / Kategori Mesin:", list_kategori_mesin, key="sb_kat_mesin_tab5")
-
-            df_oee_tab5 = df_oee.copy()
-            if 'NO_MESIN_LINE' not in df_oee_tab5.columns:
-                df_oee_tab5['NO_MESIN_LINE'] = ''
-            if 'CAPAIN_PRODUKSI_PCS' not in df_oee_tab5.columns:
-                df_oee_tab5['CAPAIN_PRODUKSI_PCS'] = 0
-
-            df_sic_tab5 = df_sic.copy()
-            if 'NO_MESIN_LINE' not in df_sic_tab5.columns:
-                df_sic_tab5['NO_MESIN_LINE'] = ''
-            if 'OUTPUT_PCS' not in df_sic_tab5.columns:
-                df_sic_tab5['OUTPUT_PCS'] = 0
-
-            logs_oee = df_oee_tab5[['NAMA_MESIN', 'NO_MESIN_LINE', 'TIMESTAMP', 'NO_BATCH', 'CAPAIN_PRODUKSI_PCS']].rename(
-                columns={'CAPAIN_PRODUKSI_PCS': 'OUTPUT_PCS'}
-            )
-            logs_sic = df_sic_tab5[['NAMA_MESIN', 'NO_MESIN_LINE', 'TIMESTAMP', 'NO_BATCH', 'OUTPUT_PCS']]
-            
-            df_all_logs = pd.concat([logs_oee, logs_sic], ignore_index=True)
-            df_all_logs['NAMA_MESIN_CLEAN'] = df_all_logs['NAMA_MESIN'].astype(str).str.strip().str.title()
-            df_all_logs['OUTPUT_PCS'] = pd.to_numeric(df_all_logs['OUTPUT_PCS'], errors='coerce').fillna(0)
-            df_all_logs['LINE_DISPLAY'] = df_all_logs['NO_MESIN_LINE'].apply(format_line_number)
-
-            df_selected_kat = df_all_logs[df_all_logs['NAMA_MESIN_CLEAN'] == pilih_kat_mesin].copy()
-
-            df_oee_full_tab5 = df_oee_full.copy()
-            if 'NO_MESIN_LINE' not in df_oee_full_tab5.columns:
-                df_oee_full_tab5['NO_MESIN_LINE'] = ''
-            
-            df_sic_full_tab5 = df_sic_full.copy()
-            if 'NO_MESIN_LINE' not in df_sic_full_tab5.columns:
-                df_sic_full_tab5['NO_MESIN_LINE'] = ''
-
-            full_oee_lines = df_oee_full_tab5[df_oee_full_tab5['NAMA_MESIN'].astype(str).str.strip().str.title() == pilih_kat_mesin]['NO_MESIN_LINE'].apply(format_line_number) if not df_oee_full_tab5.empty else pd.Series(dtype=str)
-            full_sic_lines = df_sic_full_tab5[df_sic_full_tab5['NAMA_MESIN'].astype(str).str.strip().str.title() == pilih_kat_mesin]['NO_MESIN_LINE'].apply(format_line_number) if not df_sic_full_tab5.empty else pd.Series(dtype=str)
-            
-            all_known_lines = sorted(list(set(pd.concat([full_oee_lines, full_sic_lines]).unique())))
-
-            if not all_known_lines:
-                all_known_lines = ["Line Unknown"]
-
-            line_summary = []
-            for l_name in all_known_lines:
-                line_logs = df_selected_kat[df_selected_kat['LINE_DISPLAY'] == l_name]
-                tot_out = line_logs['OUTPUT_PCS'].sum()
-                
-                last_batch = "-"
-                if not line_logs.empty:
-                    valid_b = line_logs[line_logs['NO_BATCH'].astype(str).str.strip() != '']['NO_BATCH']
-                    if not valid_b.empty:
-                        last_batch = valid_b.iloc[-1]
-                
-                status_str = "Aktif Beroperasi" if tot_out > 0 else "Idle / Non-Aktif"
-                line_summary.append({
-                    'LINE_DISPLAY': l_name,
-                    'TOTAL_OUTPUT': tot_out,
-                    'NO_BATCH': last_batch,
-                    'STATUS': status_str
-                })
-            
-            df_line_status = pd.DataFrame(line_summary)
-            
-            cnt_running = (df_line_status['STATUS'] == 'Aktif Beroperasi').sum()
-            cnt_idle = (df_line_status['STATUS'] == 'Idle / Non-Aktif').sum()
-            cnt_total = len(df_line_status)
-
-            m_col1, m_col2, m_col3 = st.columns(3)
-            m_col1.metric("🟢 Line Aktif Beroperasi", f"{cnt_running} Line")
-            m_col2.metric("🔘 Line Idle / Non-Aktif", f"{cnt_idle} Line")
-            m_col3.metric(f"🏭 Total Line ({pilih_kat_mesin})", f"{cnt_total} Line")
-
-            st.markdown("---")
-
-            with st.expander(f"📌 Tampilkan Kartu Status Line - {pilih_kat_mesin} ({cnt_total} Line)", expanded=True):
-                cols_per_row = 4
-                line_list = df_line_status.to_dict('records')
-                
-                for i in range(0, len(line_list), cols_per_row):
-                    cols = st.columns(cols_per_row)
-                    for j, l_data in enumerate(line_list[i:i+cols_per_row]):
-                        with cols[j]:
-                            is_running = l_data['STATUS'] == 'Aktif Beroperasi'
-                            card_bg = "#1e4620" if is_running else "#3a3a3a"
-                            border_color = "#2e7d32" if is_running else "#616161"
-                            status_icon = "🟢 AKTIF" if is_running else "🔘 IDLE"
-                            
-                            st.markdown(
-                                f"""
-                                <div style="background-color: {card_bg}; padding: 12px; border-radius: 8px; border: 1px solid {border_color}; margin-bottom: 10px;">
-                                    <h5 style="margin:0; color: white;">{l_data['LINE_DISPLAY']}</h5>
-                                    <p style="margin:2px 0; font-size: 11px; color: #a5d6a7;"><b>Mesin:</b> {pilih_kat_mesin}</p>
-                                    <p style="margin:2px 0; font-size: 12px; color: #ddd;"><b>Status:</b> {status_icon}</p>
-                                    <p style="margin:2px 0; font-size: 11px; color: #bbb;"><b>Batch Terakhir:</b> {l_data['NO_BATCH']}</p>
-                                    <p style="margin:2px 0; font-size: 11px; color: #bbb;"><b>Total Output:</b> {l_data['TOTAL_OUTPUT']:,.0f} Pcs</p>
-                                </div>
-                                """,
-                                unsafe_allow_html=True
-                            )
-        else:
-            st.info("Tidak ada data jenis mesin yang terdeteksi.")
+        tampilkan_status_mesin()
 
         st.markdown("---")
         # ==========================================
