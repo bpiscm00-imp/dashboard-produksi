@@ -1,13 +1,15 @@
 """
 planning_ui.py
-Tab Planning: papan harian + isi rencana. Dipanggil dari app.py lewat tampilkan_planning(conn).
-Tabel database dibuat oleh sql/001_production_plan.sql. Aturan & validasi ada di planning_engine.py.
+Tab Planning (papan harian, isi rencana, evaluasi) dan bagian plan vs aktual pada tab proses. Dipanggil dari app.py.
+Tabel database dibuat oleh sql/001_production_plan.sql. Aturan isian ada di planning_engine.py, hitungan plan vs aktual di plan_vs_aktual.py.
 """
 import hmac
+import inspect
 import time as _time
 from datetime import timedelta
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import text
 
@@ -15,6 +17,7 @@ from planning_engine import (
     SITE, PROSES_UOM, JAM_SHIFT, KOLOM_ISIAN, label_shift, format_angka,
     siapkan_tabel, rapikan_baris, validasi, tanpa_nomor, html_papan,
 )
+from plan_vs_aktual import hari_kerja_kini, hitung_evaluasi, rekap_evaluasi, evaluasi_periode
 
 MAKS_PIN_SALAH = 5
 JEDA_PIN_DETIK = 60
@@ -40,6 +43,15 @@ SQL_RENCANA = """
 def muat_rencana(_conn, tgl):
     """Rencana aktif pada satu tanggal produksi."""
     df = _conn.query(SQL_RENCANA, params={"tgl": tgl}, ttl=0)
+    for k in ('target', 'manpower'):
+        df[k] = pd.to_numeric(df[k], errors='coerce')
+    return df
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def muat_rencana_rentang(_conn, awal, akhir):
+    df = _conn.query("SELECT tanggal_produksi, proses, shift, mesin, target, manpower FROM t_production_plan "
+                     "WHERE diganti_pada IS NULL AND tanggal_produksi BETWEEN :a AND :b", params={"a": awal, "b": akhir}, ttl=0)
     for k in ('target', 'manpower'):
         df[k] = pd.to_numeric(df[k], errors='coerce')
     return df
@@ -248,6 +260,7 @@ def _klik_simpan(conn, slot, baris, pic):
         ss["plan_pesan"] = ("error", f"Gagal menyimpan, isian Anda masih ada di tabel. Detail: {e}")
         return
     muat_rencana.clear()
+    muat_rencana_rentang.clear()
     cari_tanggal_sebelumnya.clear()
     _buang_draf(slot)
     ss["plan_papan_tgl"] = slot[0]
@@ -351,21 +364,158 @@ def _isi(conn, hari_ini):
         st.text_input("Ketik nama produk lalu tekan Enter", key="plan_produk_baru", on_change=_tambah_produk, args=(slot,))
 
 
+# ==========================================
+# PLAN VS AKTUAL
+# ==========================================
+_WARNA = {
+    **dict.fromkeys(("Sesuai", "Tercapai", "Terlaksana"), "color:#1a8a4a;font-weight:600"),
+    **dict.fromkeys(("Mendekati", "Jalan tanpa plan", "Tidak di-plan", "Target kosong", "OEE belum diisi", "Kg belum dicatat", "Batch berlanjut"),
+                    "color:#b36b00;font-weight:600"),
+    **dict.fromkeys(("Plan tidak jalan", "Tidak berproduksi", "Di bawah plan"), "color:#d63b3b;font-weight:600"),
+}
+
+
+def _tabel(df):
+    persen = [k for k in df.columns if k.endswith("%")]
+    angka = [k for k in df.select_dtypes("number").columns if k not in persen]
+    gaya = df.style.format({**{k: (lambda v: "" if pd.isna(v) else format_angka(v)) for k in angka},
+                            **{k: (lambda v: "" if pd.isna(v) else f"{v:.1f}%".replace(".", ",")) for k in persen}})
+    status = [k for k in ("Status Mesin", "Status Output") if k in df.columns]
+    if status:
+        gaya = gaya.map(lambda v: _WARNA.get(v, ""), subset=status)
+    # placeholder (sel kosong) baru ada di Streamlit versi lebih baru; tanpa itu sel kosong tampil "None"
+    opsi = {"placeholder": "-"} if "placeholder" in inspect.signature(st.dataframe).parameters else {}
+    st.dataframe(gaya, use_container_width=True, hide_index=True, height=min(38 + 35 * len(df), 720), **opsi)
+
+
+def _sekarang():
+    return pd.Timestamp.now(tz="Asia/Jakarta").tz_localize(None)
+
+
+def _evaluasi(conn, muat_aktual):
+    kini = hari_kerja_kini(_sekarang()).date()
+    k1, k2, k3 = st.columns([2, 1, 1.4], vertical_alignment="bottom")
+    with k1:
+        tgl = _pilih_tanggal("plan_eval_tgl", kini - timedelta(days=1))
+    batas = k2.number_input('Batas "Mendekati" (%)', 1, 100, 90, key="plan_eval_batas")
+    sembunyi = k3.checkbox("Sembunyikan mesin tanpa plan dan aktual", value=True, key="plan_eval_sembunyi")
+    st.markdown(f"#### Evaluasi plan vs aktual, {_tanggal_id(tgl)}")
+    if tgl > kini:
+        st.info("Tanggal ini belum berjalan, jadi belum ada data aktual.")
+        return
+    if tgl == kini:
+        st.warning("Hari kerja ini belum selesai. Mesin yang belum mengisi form masih terbaca **Plan tidak jalan**.")
+    plan = muat_rencana(conn, tgl)
+    if plan.empty:
+        st.info("Tidak ada rencana pada tanggal ini, sehingga semua aktual terbaca **Jalan tanpa plan**.")
+    aktual, sic_jalan = muat_aktual(tgl, tgl)
+    detail = hitung_evaluasi(plan, aktual, sic_jalan, tgl, muat_mesin(conn), batas / 100)
+    _tabel(rekap_evaluasi(detail))
+    st.markdown("**Rincian per mesin**")
+    if sembunyi:
+        detail = detail[detail['Status Mesin'] != '-']
+    if detail.empty:
+        st.info("Tidak ada plan maupun aktual pada tanggal ini.")
+    else:
+        _tabel(detail)
+    st.caption("Pcs dari form OEE. Kg = bobot batch, dihitung sekali pada hari kerja terakhir batch di mesin itu. Timbang dinilai terlaksana atau tidak. "
+               "Hari kerja berganti pukul 06:15.")
+
+
+def _pesan_gagal(e):
+    if "t_production_plan" in str(e) or "t_plan_mesin" in str(e):
+        st.warning("Tabel planning belum bisa dibaca. Jalankan `sql/001_production_plan.sql` di Supabase SQL Editor, lalu muat ulang halaman.")
+        with st.expander("Detail"):
+            st.code(str(e))
+    else:
+        st.error(f"Bagian planning mengalami kesalahan: {e}")
+
+
+def _perbandingan_output(aktual, awal, akhir, proses, df_sic_fp, df_oee_fp):
+    """Total Output harian: cara lama (SIC, tanggal kalender) vs OEE kalender vs usulan (OEE, hari kerja)."""
+    def harian(df, kol):
+        if df is None or len(df) == 0:
+            return pd.Series(dtype=float)
+        return pd.to_numeric(df[kol], errors='coerce').fillna(0).groupby(pd.to_datetime(df['TIMESTAMP']).dt.normalize()).sum()
+
+    a = aktual[aktual['proses'].isin(proses) & aktual['tanggal'].between(pd.Timestamp(awal), pd.Timestamp(akhir))]
+    t = pd.DataFrame({
+        'Sekarang (SIC, ganti hari 00:00)': harian(df_sic_fp, 'OUTPUT_PCS'),
+        'OEE, ganti hari 00:00': harian(df_oee_fp, 'CAPAIN_PRODUKSI_PCS'),
+        'Usulan (OEE, ganti hari 06:15)': a.groupby('tanggal')['nilai'].sum(),
+    }).fillna(0.0).sort_index()
+    if t.empty:
+        st.info("Tidak ada data pada periode ini.")
+        return
+    lama, baru = t.columns[0], t.columns[2]
+    t['Selisih usulan vs sekarang'] = t[baru] - t[lama]
+    t['Selisih %'] = (t[baru] / t[lama].where(t[lama] > 0) - 1) * 100
+    tl, tb = t[lama].sum(), t[baru].sum()
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total sekarang (SIC)", f"{format_angka(tl)} Pcs")
+    c2.metric("Total usulan (OEE)", f"{format_angka(tb)} Pcs")
+    c3.metric("Selisih", f"{format_angka(tb - tl)} Pcs", f"{(tb / tl - 1) * 100:+.1f}%".replace(".", ",") if tl > 0 else None, delta_color="off")
+    t.insert(0, 'Tanggal', [d.strftime('%d/%m/%Y') for d in t.index])
+    _tabel(t.reset_index(drop=True))
+    st.caption("Metrik Total Output di atas masih memakai cara sekarang. Tabel ini untuk memutuskan apakah akan diganti.")
+
+
+def tampilkan_plan_vs_aktual(conn, muat_aktual, proses, awal, akhir, df_sic_lama=None, df_oee_lama=None):
+    """Bagian plan pada tab proses. Hanya hari kerja yang sudah selesai dan punya rencana yang dinilai."""
+    try:
+        satuan = PROSES_UOM[proses[0]]
+        st.markdown(f"### 🎯 Plan vs aktual: {' & '.join(proses)}")
+        plan = muat_rencana_rentang(conn, awal, akhir)
+        ada_plan = plan['proses'].isin(proses).any()
+        aktual, sic_jalan = muat_aktual(awal, akhir) if ada_plan or df_sic_lama is not None else (None, None)
+        d, hari = evaluasi_periode(plan, aktual, sic_jalan, awal, akhir, _sekarang(), muat_mesin(conn), proses) if ada_plan else (pd.DataFrame(), [])
+        if not hari:
+            st.info("Belum ada hari kerja selesai yang punya rencana pada periode ini.")
+        else:
+            r = rekap_evaluasi(d, proses)
+            target, akt, lain = r['Target'].sum(), r['Aktual Output'].sum(), r['Aktual tanpa plan'].sum()
+            n, ok = int(r['Mesin di-plan'].sum()), int(r['Plan & jalan'].sum())
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Target plan", f"{format_angka(target)} {satuan}")
+            c2.metric("Aktual mesin ter-plan", f"{format_angka(akt)} {satuan}", help="Dari form OEE")
+            c3.metric("Pencapaian plan", f"{akt / target * 100:.1f}%".replace(".", ",") if target > 0 else "-")
+            c4.metric("Kepatuhan mesin", f"{ok / n * 100:.1f}%".replace(".", ",") if n else "-", help="Mesin ter-plan yang jalan dibagi semua mesin ter-plan, dihitung per hari")
+            st.caption(f"Dinilai: {len(hari)} hari kerja yang selesai dan punya rencana ({hari[0]:%d/%m} s.d. {hari[-1]:%d/%m}). {ok} dari {n} mesin-hari jalan. "
+                       f"Output tanpa plan pada hari yang sama: {format_angka(lain)} {satuan}.")
+            g = d.groupby(['Proses', 'Mesin / Line'], sort=False)[['Target', 'Aktual']].sum().reset_index()
+            g = g.iloc[::-1]
+            fig = go.Figure([
+                go.Bar(y=g['Mesin / Line'], x=g['Aktual'], orientation='h', name='Aktual', marker_color='#2F6FB0',
+                       hovertemplate='%{y}<br>Aktual: %{x:,.0f}<extra></extra>'),
+                go.Scatter(y=g['Mesin / Line'], x=g['Target'].where(g['Target'] > 0), mode='markers', name='Target plan',
+                           marker=dict(symbol='line-ns', size=20, line=dict(width=4, color='#E4572E')),
+                           hovertemplate='%{y}<br>Target: %{x:,.0f}<extra></extra>'),
+            ])
+            fig.update_layout(height=max(260, 90 + 34 * len(g)), margin=dict(t=40, b=10), xaxis_title=satuan, separators=',.',
+                              legend=dict(orientation='h', yanchor='bottom', y=1.0, xanchor='right', x=1))
+            st.plotly_chart(fig, use_container_width=True, key=f"plan_grafik_{'_'.join(proses)}")
+            with st.expander("Rincian per hari dan mesin"):
+                x = d.copy()
+                x['Tanggal'] = x['Tanggal'].dt.strftime('%d/%m/%Y')
+                _tabel(x)
+        if df_sic_lama is not None:
+            with st.expander("🔍 Cek angka Total Output: cara sekarang vs usulan"):
+                _perbandingan_output(aktual, awal, akhir, proses, df_sic_lama, df_oee_lama)
+    except Exception as e:
+        _pesan_gagal(e)
+    st.markdown("---")
+
+
 @st.fragment
-def tampilkan_planning(conn):
-    """Fragment: mengisi tabel tidak menghitung ulang tab lain."""
+def tampilkan_planning(conn, muat_aktual):
+    """Fragment: mengisi tabel tidak menghitung ulang tab lain. muat_aktual(awal, akhir) -> (df_aktual, sic_jalan)."""
     st.subheader("🗓️ Planning Produksi Harian")
     hari_ini = pd.Timestamp.now(tz="Asia/Jakarta").date()
-    try:
-        tab_papan, tab_isi = st.tabs(["Papan harian", "Isi rencana"])
-        with tab_papan:
-            _papan(conn, hari_ini)
-        with tab_isi:
-            _isi(conn, hari_ini)
-    except Exception as e:
-        if "t_production_plan" in str(e) or "t_plan_mesin" in str(e):
-            st.warning("Tabel planning belum bisa dibaca. Jalankan `sql/001_production_plan.sql` di Supabase SQL Editor, lalu muat ulang halaman.")
-            with st.expander("Detail"):
-                st.code(str(e))
-        else:
-            st.error(f"Tab Planning mengalami kesalahan: {e}")
+    tab_papan, tab_isi, tab_eval = st.tabs(["Papan harian", "Isi rencana", "Evaluasi plan vs aktual"])
+    for tab, isi in ((tab_papan, lambda: _papan(conn, hari_ini)), (tab_isi, lambda: _isi(conn, hari_ini)),
+                     (tab_eval, lambda: _evaluasi(conn, muat_aktual))):
+        with tab:
+            try:
+                isi()
+            except Exception as e:
+                _pesan_gagal(e)

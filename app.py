@@ -237,6 +237,27 @@ def load_data_kepatuhan(win_start, win_end):
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def load_aktual_plan(awal, akhir):
+    """Data aktual untuk plan vs aktual (satu sumber untuk semua tab). Definisi hitungan: plan_vs_aktual.py."""
+    from plan_vs_aktual import TOLERANSI_HARI, aktual_kosong, hitung_aktual, proses_mesin, PROSES_KG
+    # Form shift 3 / form terlambat diisi beberapa hari setelah tanggal kerjanya -> jendela muat dilebihkan
+    win_end = min(akhir + timedelta(days=TOLERANSI_HARI), pd.Timestamp.now(tz="Asia/Jakarta").date())
+    if awal > win_end:
+        return aktual_kosong()
+    r_qc, r_sic, r_oee, _ = load_data_from_supabase(awal, win_end)
+    if r_oee.empty and r_sic.empty:
+        return aktual_kosong()
+    _, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
+    h_oee = h_sic = None
+    pre = c_oee[c_oee['NAMA_MESIN'].map(proses_mesin).isin(PROSES_KG)] if not c_oee.empty else c_oee
+    if not pre.empty:
+        params = {"keys": sorted({kunci_batch(x) for x in pre['NO_BATCH']})}
+        q_oee, q_sic, q_qc = (conn.query(t.format(where=SQL_WHERE_BATCH), params=params, ttl=300) for t in (SQL_OEE_TMPL, SQL_SIC_TMPL, SQL_QC_TMPL))
+        _, h_sic, h_oee, _, _ = clean_data(q_qc, q_sic, q_oee)
+    return hitung_aktual(c_oee, c_sic, h_oee, h_sic)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def cached_get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date):
     return get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date)
 
@@ -486,9 +507,9 @@ try:
     # TAB PLANNING: PAPAN HARIAN & ISI RENCANA
     # ==========================================
     if planning_aktif:
-        from planning_ui import tampilkan_planning
+        from planning_ui import tampilkan_planning, tampilkan_plan_vs_aktual
         with _tabs[0]:
-            tampilkan_planning(conn)
+            tampilkan_planning(conn, load_aktual_plan)
 
     # ==========================================
     # TAB 1: RINGKASAN EKSEKUTIF & OEE
@@ -532,6 +553,9 @@ try:
         col6.metric("Nilai OEE", f"{nilai_oee:.2f} %")
 
         st.markdown("---")
+        if planning_aktif:
+            tampilkan_plan_vs_aktual(conn, load_aktual_plan, ('Press', 'Filling'), start_date, end_date,
+                                     df_sic_lama=df_sic[kondisi_fp] if not df_sic.empty else df_sic, df_oee_lama=df_oee_perf_fp)
         
         col_chart1, col_chart2 = st.columns(2)
         with col_chart1:
@@ -1539,6 +1563,8 @@ try:
     # ==========================================
     with tab_pack:
         st.subheader("📦 Proses Packing (Satuan Pcs)")
+        if planning_aktif:
+            tampilkan_plan_vs_aktual(conn, load_aktual_plan, ('Packing', 'Blister'), start_date, end_date)
         pk = hitung_packing(df_oee, df_qc, df_sic, df_target)
         sub_man, sub_mesin = st.tabs(["🖐️ Packing Manual (tanpa mesin)", "⚙️ Conveyer, Blister & Sealer/Kartoning (berbasis mesin)"])
 
