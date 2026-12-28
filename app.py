@@ -237,6 +237,27 @@ def load_data_kepatuhan(win_start, win_end):
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def load_aktual_plan(awal, akhir):
+    """Data aktual untuk plan vs aktual (satu sumber untuk semua tab). Definisi hitungan: plan_vs_aktual.py."""
+    from plan_vs_aktual import TOLERANSI_HARI, aktual_kosong, hitung_aktual, proses_mesin, PROSES_KG
+    # Form shift 3 / form terlambat diisi beberapa hari setelah tanggal kerjanya -> jendela muat dilebihkan
+    win_end = min(akhir + timedelta(days=TOLERANSI_HARI), pd.Timestamp.now(tz="Asia/Jakarta").date())
+    if awal > win_end:
+        return aktual_kosong()
+    r_qc, r_sic, r_oee, _ = load_data_from_supabase(awal, win_end)
+    if r_oee.empty and r_sic.empty:
+        return aktual_kosong()
+    _, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
+    h_oee = h_sic = None
+    pre = c_oee[c_oee['NAMA_MESIN'].map(proses_mesin).isin(PROSES_KG)] if not c_oee.empty else c_oee
+    if not pre.empty:
+        params = {"keys": sorted({kunci_batch(x) for x in pre['NO_BATCH']})}
+        q_oee, q_sic, q_qc = (conn.query(t.format(where=SQL_WHERE_BATCH), params=params, ttl=300) for t in (SQL_OEE_TMPL, SQL_SIC_TMPL, SQL_QC_TMPL))
+        _, h_sic, h_oee, _, _ = clean_data(q_qc, q_sic, q_oee)
+    return hitung_aktual(c_oee, c_sic, h_oee, h_sic)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def cached_get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date):
     return get_rapport_cards_range(df_oee, df_sic, df_qc, start_date, end_date)
 
@@ -468,7 +489,9 @@ try:
     df_oee_full = df_oee.copy()
 
     # TAB NAVIGATION
-    tab1, tab_pre, tab_pack, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    # Tab Planning TERSEMBUNYI secara default. Untuk menampilkan, isi di Streamlit Secrets: PLANNING_AKTIF = true
+    planning_aktif = st.secrets.get("PLANNING_AKTIF", False) is True
+    _tabs = st.tabs((["🗓️ Planning"] if planning_aktif else []) + [
         "📊 Proses Filling: Ringkasan & OEE",
         "🧪 Proses Pre-Filling (Kg)",
         "📦 Proses Packing (Pcs)",
@@ -478,6 +501,15 @@ try:
         "🏭 Monitoring Operasional & WIP",
         "📄 Report Harian (H-1)"
     ])
+    tab1, tab_pre, tab_pack, tab2, tab3, tab4, tab5, tab6 = _tabs[-8:]
+
+    # ==========================================
+    # TAB PLANNING: PAPAN HARIAN & ISI RENCANA
+    # ==========================================
+    if planning_aktif:
+        from planning_ui import data_plan_report, tampilkan_planning, tampilkan_plan_vs_aktual
+        with _tabs[0]:
+            tampilkan_planning(conn, load_aktual_plan)
 
     # ==========================================
     # TAB 1: RINGKASAN EKSEKUTIF & OEE
@@ -521,6 +553,9 @@ try:
         col6.metric("Nilai OEE", f"{nilai_oee:.2f} %")
 
         st.markdown("---")
+        if planning_aktif:
+            tampilkan_plan_vs_aktual(conn, load_aktual_plan, ('Press', 'Filling'), start_date, end_date,
+                                     df_sic_lama=df_sic[kondisi_fp] if not df_sic.empty else df_sic, df_oee_lama=df_oee_perf_fp)
         
         col_chart1, col_chart2 = st.columns(2)
         with col_chart1:
@@ -1005,8 +1040,11 @@ try:
     with tab4:
         st.subheader("📋 Rapport Card Compliance Operator & Missed QC Checklist")
         
-        fonnte_token = st.secrets.get("FONNTE_TOKEN", "T3rQq4tCo8hEAC9ovYpa")
-        wa_target_no = st.secrets.get("WA_TARGET", "6281283430510")
+        # Fitur kirim WhatsApp (Fonnte) NONAKTIF secara default. Untuk mengaktifkan kembali, isi di Streamlit Secrets:
+        #   WA_AKTIF = true, FONNTE_TOKEN = "...", WA_TARGET = "..."   (token & nomor jangan ditulis di kode)
+        fonnte_token = st.secrets.get("FONNTE_TOKEN", "")
+        wa_target_no = st.secrets.get("WA_TARGET", "")
+        wa_aktif = st.secrets.get("WA_AKTIF", False) is True and bool(fonnte_token) and bool(wa_target_no)
         
         col_m1, col_m2 = st.columns([2, 3])
         with col_m1:
@@ -1147,7 +1185,7 @@ try:
                         sign = "+" if s['selisih'] > 0 else ""
                         st.warning(f"• **{s['mesin']}**{tgl_s} (Batch: `{s['batch']}`)\n  ↳ Akurasi: **{s['akurasi']}** (OEE: {s['oeeOut']:,.0f} vs SIC: {s['sicOut']:,.0f} | Diff: {sign}{s['selisih']:,.0f} Pcs)")
                 
-                if st.button(f"📲 Kirim Rapport Card {selected_op} via WhatsApp (Fonnte)"):
+                if wa_aktif and st.button(f"📲 Kirim Rapport Card {selected_op} via WhatsApp (Fonnte)"):
                     msg_wa = build_wa_msg_operator(card_user, periode_judul)
                     res_wa = send_fonnte_wa(fonnte_token, wa_target_no, msg_wa)
                     if res_wa.get("status") or res_wa.get("detail"):
@@ -1163,7 +1201,7 @@ try:
         
         if qc_pending:
             st.dataframe(pd.DataFrame(qc_pending), use_container_width=True)
-            if st.button("📲 Send Alert Missed QC List via WhatsApp (Fonnte)"):
+            if wa_aktif and st.button("📲 Send Alert Missed QC List via WhatsApp (Fonnte)"):
                 msg_qc = build_wa_msg_qc(qc_pending, periode_judul)
                 res_qc = send_fonnte_wa(fonnte_token, wa_target_no, msg_qc)
                 if res_qc.get("status") or res_qc.get("detail"):
@@ -1459,6 +1497,8 @@ try:
             "(satu nilai per mesin, tidak dijumlahkan antar cycle). Bila kosong pada Mixing 500/200 Kg, dipakai angka kapasitas pada nama mesin. "
             "Output dihitung sekali per batch pada **tanggal selesai**-nya. Proses Timbang dikecualikan."
         )
+        if planning_aktif:
+            tampilkan_plan_vs_aktual(conn, load_aktual_plan, ('Mixing', 'TR', 'Hammer', 'Timbang'), start_date, end_date)
         df_pre_anchor = df_oee[df_oee['NAMA_MESIN'].map(kelompok_proses).isin(['Mixing', 'TR', 'Hammer'])] if not df_oee.empty else df_oee
         if df_pre_anchor.empty:
             st.info("Tidak ada data Mixing/TR/Hammer pada periode ini.")
@@ -1525,6 +1565,8 @@ try:
     # ==========================================
     with tab_pack:
         st.subheader("📦 Proses Packing (Satuan Pcs)")
+        if planning_aktif:
+            tampilkan_plan_vs_aktual(conn, load_aktual_plan, ('Packing', 'Blister'), start_date, end_date)
         pk = hitung_packing(df_oee, df_qc, df_sic, df_target)
         sub_man, sub_mesin = st.tabs(["🖐️ Packing Manual (tanpa mesin)", "⚙️ Conveyer, Blister & Sealer/Kartoning (berbasis mesin)"])
 
@@ -1627,7 +1669,8 @@ try:
                     # Rentang H-1 s.d. H0 agar logika tanggal kerja (cut-off 06:15) pada compliance lengkap
                     r_qc, r_sic, r_oee, r_target = load_data_from_supabase(report_date - timedelta(days=1), report_date + timedelta(days=1))
                     c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
-                    st.session_state["report_hasil"] = generate_report(report_date, c_oee, c_sic, c_qc, r_target)
+                    plan_rep, pesan_plan = data_plan_report(conn, load_aktual_plan, report_date) if planning_aktif else (None, None)
+                    st.session_state["report_hasil"] = {**generate_report(report_date, c_oee, c_sic, c_qc, r_target, plan_rep), "pesan_plan": pesan_plan}
             except Exception as e_rep:
                 st.session_state.pop("report_hasil", None)
                 st.error(f"Gagal membuat report: {e_rep}")
@@ -1637,14 +1680,22 @@ try:
             for w_ in hasil["data"].get("peringatan", []):
                 st.warning(w_)
             nama_file = f"Daily_Report_{report_date.strftime('%Y-%m-%d')}"
-            col_d1, col_d2, _ = st.columns([1, 1, 3])
+            if hasil.get("pesan_plan"):
+                st.caption(hasil["pesan_plan"])
+            png_plan = hasil.get("png_plan")
+            col_d1, col_d2, col_d3 = st.columns([1, 1, 3] if not png_plan else 3)
             with col_d1:
                 st.download_button("⬇️ Download PDF (A4)", data=hasil["pdf"], file_name=f"{nama_file}.pdf",
                                    mime="application/pdf", use_container_width=True)
             with col_d2:
                 st.download_button("🖼️ Download Gambar (PNG)", data=hasil["png"], file_name=f"{nama_file}.png",
                                    mime="image/png", use_container_width=True)
+            if png_plan:
+                col_d3.download_button("🖼️ Download Gambar Plan (PNG)", data=png_plan, file_name=f"{nama_file}_Plan.png",
+                                       mime="image/png", use_container_width=True)
             st.image(hasil["png"], caption=f"Pratinjau report {format_tanggal_id(report_date)}", use_container_width=True)
+            if png_plan:
+                st.image(png_plan, caption="Halaman 2: plan vs aktual", use_container_width=True)
         elif hasil:
             st.caption("Report yang tersimpan berasal dari tanggal sebelumnya. Klik **Generate Report** untuk membuat report H-1 terbaru.")
 
