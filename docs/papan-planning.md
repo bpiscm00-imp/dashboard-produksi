@@ -44,6 +44,23 @@ Saklar di Streamlit Secrets: `PLANNING_AKTIF` (tampil atau sembunyi untuk semua 
 10. Baris ringkasan papan (jumlah rencana dan manpower) mengikuti filter shift dan site.
 11. Papan memperbarui diri otomatis, dan tampilan ponsel.
 
+### Batasan data: sinkron sekali sehari
+Data aktual masuk ke Supabase sekali sehari pukul 07:00, jadi realisasi hari berjalan hampir kosong sampai besok pagi.
+Rinciannya ada di `docs/optimalisasi-dashboard.md`.
+
+### Lanjutan: status mesin digabung dengan rencana
+Dikerjakan **setelah planning dipakai rutin**, belum sekarang. Melanjutkan status mesin di tab "Monitoring Operasional & WIP"
+(Aktif, Jalan hari ini, Tidak ada aktivitas hari ini) menjadi:
+- Jalan sesuai rencana
+- Perlu dicek
+- Belum jalan
+- Menunggu jadwal
+- Jalan tanpa rencana
+- Selesai
+- Tidak dijadwalkan
+
+Pakai pencocokan mesin yang sudah ada di `plan_vs_aktual.py` (`kunci_mesin`, `kunci_dari_plan`), jangan membuat pencocokan baru.
+
 ## 4. Keputusan yang masih terbuka
 - Total Output di tab Filling: tetap dari SIC atau diganti ke OEE? Bandingkan dulu lewat panel "Cek angka Total Output" di tab Filling.
 - Fitur mana yang dikerjakan lebih dulu, setelah papan dipakai beberapa hari.
