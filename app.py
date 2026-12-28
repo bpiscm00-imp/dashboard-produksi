@@ -507,7 +507,7 @@ try:
     # TAB PLANNING: PAPAN HARIAN & ISI RENCANA
     # ==========================================
     if planning_aktif:
-        from planning_ui import tampilkan_planning, tampilkan_plan_vs_aktual
+        from planning_ui import data_plan_report, tampilkan_planning, tampilkan_plan_vs_aktual
         with _tabs[0]:
             tampilkan_planning(conn, load_aktual_plan)
 
@@ -1497,6 +1497,8 @@ try:
             "(satu nilai per mesin, tidak dijumlahkan antar cycle). Bila kosong pada Mixing 500/200 Kg, dipakai angka kapasitas pada nama mesin. "
             "Output dihitung sekali per batch pada **tanggal selesai**-nya. Proses Timbang dikecualikan."
         )
+        if planning_aktif:
+            tampilkan_plan_vs_aktual(conn, load_aktual_plan, ('Mixing', 'TR', 'Hammer', 'Timbang'), start_date, end_date)
         df_pre_anchor = df_oee[df_oee['NAMA_MESIN'].map(kelompok_proses).isin(['Mixing', 'TR', 'Hammer'])] if not df_oee.empty else df_oee
         if df_pre_anchor.empty:
             st.info("Tidak ada data Mixing/TR/Hammer pada periode ini.")
@@ -1667,7 +1669,8 @@ try:
                     # Rentang H-1 s.d. H0 agar logika tanggal kerja (cut-off 06:15) pada compliance lengkap
                     r_qc, r_sic, r_oee, r_target = load_data_from_supabase(report_date - timedelta(days=1), report_date + timedelta(days=1))
                     c_qc, c_sic, c_oee, _, _ = clean_data(r_qc, r_sic, r_oee)
-                    st.session_state["report_hasil"] = generate_report(report_date, c_oee, c_sic, c_qc, r_target)
+                    plan_rep, pesan_plan = data_plan_report(conn, load_aktual_plan, report_date) if planning_aktif else (None, None)
+                    st.session_state["report_hasil"] = {**generate_report(report_date, c_oee, c_sic, c_qc, r_target, plan_rep), "pesan_plan": pesan_plan}
             except Exception as e_rep:
                 st.session_state.pop("report_hasil", None)
                 st.error(f"Gagal membuat report: {e_rep}")
@@ -1677,14 +1680,22 @@ try:
             for w_ in hasil["data"].get("peringatan", []):
                 st.warning(w_)
             nama_file = f"Daily_Report_{report_date.strftime('%Y-%m-%d')}"
-            col_d1, col_d2, _ = st.columns([1, 1, 3])
+            if hasil.get("pesan_plan"):
+                st.caption(hasil["pesan_plan"])
+            png_plan = hasil.get("png_plan")
+            col_d1, col_d2, col_d3 = st.columns([1, 1, 3] if not png_plan else 3)
             with col_d1:
                 st.download_button("⬇️ Download PDF (A4)", data=hasil["pdf"], file_name=f"{nama_file}.pdf",
                                    mime="application/pdf", use_container_width=True)
             with col_d2:
                 st.download_button("🖼️ Download Gambar (PNG)", data=hasil["png"], file_name=f"{nama_file}.png",
                                    mime="image/png", use_container_width=True)
+            if png_plan:
+                col_d3.download_button("🖼️ Download Gambar Plan (PNG)", data=png_plan, file_name=f"{nama_file}_Plan.png",
+                                       mime="image/png", use_container_width=True)
             st.image(hasil["png"], caption=f"Pratinjau report {format_tanggal_id(report_date)}", use_container_width=True)
+            if png_plan:
+                st.image(png_plan, caption="Halaman 2: plan vs aktual", use_container_width=True)
         elif hasil:
             st.caption("Report yang tersimpan berasal dari tanggal sebelumnya. Klik **Generate Report** untuk membuat report H-1 terbaru.")
 

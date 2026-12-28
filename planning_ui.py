@@ -17,7 +17,8 @@ from planning_engine import (
     SITE, PROSES_UOM, JAM_SHIFT, KOLOM_ISIAN, label_shift, format_angka,
     siapkan_tabel, rapikan_baris, validasi, tanpa_nomor, html_papan,
 )
-from plan_vs_aktual import hari_kerja_kini, hitung_evaluasi, rekap_evaluasi, evaluasi_periode
+from kpi_core import CUTOFF_MENIT
+from plan_vs_aktual import GRACE_MENIT, hari_kerja_kini, hitung_evaluasi, rekap_evaluasi, evaluasi_periode
 
 MAKS_PIN_SALAH = 5
 JEDA_PIN_DETIK = 60
@@ -460,11 +461,68 @@ def _perbandingan_output(aktual, awal, akhir, proses, df_sic_fp, df_oee_fp):
     st.caption("Metrik Total Output di atas masih memakai cara sekarang. Tabel ini untuk memutuskan apakah akan diganti.")
 
 
+def _persen(v):
+    return "-" if pd.isna(v) else f"{v:.1f}%".replace(".", ",")
+
+
+def _rekap_gabungan(r, hari, satuan):
+    target, akt, lain = r['Target'].sum(), r['Aktual Output'].sum(), r['Aktual tanpa plan'].sum()
+    n, ok = int(r['Mesin di-plan'].sum()), int(r['Plan & jalan'].sum())
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Target plan", f"{format_angka(target)} {satuan}")
+    c2.metric("Aktual mesin ter-plan", f"{format_angka(akt)} {satuan}", help="Dari form OEE")
+    c3.metric("Pencapaian plan", f"{akt / target * 100:.1f}%".replace(".", ",") if target > 0 else "-")
+    c4.metric("Kepatuhan mesin", f"{ok / n * 100:.1f}%".replace(".", ",") if n else "-", help="Mesin ter-plan yang jalan dibagi semua mesin ter-plan, dihitung per hari")
+    st.caption(f"Dinilai: {len(hari)} hari kerja yang selesai dan punya rencana ({hari[0]:%d/%m} s.d. {hari[-1]:%d/%m}). {ok} dari {n} mesin-hari jalan. "
+               f"Output tanpa plan pada hari yang sama: {format_angka(lain)} {satuan}.")
+
+
+def _rekap_per_proses(r, d, hari):
+    """Kg tidak dijumlahkan antar proses: batch yang sama melewati Mixing, TR, lalu Hammer."""
+    for kol, x in zip(st.columns(len(r)), r.to_dict('records')):
+        with kol:
+            n, ok = int(x['Mesin di-plan']), int(x['Plan & jalan'])
+            st.markdown(f"**{x['Proses']}**")
+            if not n:
+                st.caption("Tidak ada rencana pada periode ini.")
+            elif x['UOM'] == '-':
+                st.metric("Terlaksana", f"{ok} dari {n} hari", help="Timbang tidak punya target Kg, hanya dinilai terlaksana atau tidak")
+            else:
+                st.metric("Pencapaian plan", _persen(x['Pencapaian %']))
+                st.caption(f"Aktual {format_angka(x['Aktual Output'])} dari target {format_angka(x['Target'])} Kg  \n"
+                           f"Kepatuhan mesin {_persen(x['Kepatuhan mesin %'])} ({ok} dari {n} mesin-hari)  \n"
+                           f"Tanpa plan {format_angka(x['Aktual tanpa plan'])} Kg")
+    st.caption(f"Dinilai: {len(hari)} hari kerja yang selesai dan punya rencana ({hari[0]:%d/%m} s.d. {hari[-1]:%d/%m}). "
+               "Kg = bobot batch, dihitung sekali pada hari kerja terakhir batch di mesin itu (ganti hari 06:15).")
+    kosong = int((d['Status Output'] == 'Kg belum dicatat').sum())
+    if kosong:
+        st.warning(f"{kosong} mesin-hari sudah jalan tetapi Kg batch-nya belum dicatat, sehingga pencapaian terbaca lebih rendah dari sebenarnya.")
+
+
+def data_plan_report(conn, muat_aktual, tgl):
+    """
+    Data halaman plan vs aktual pada Report Harian (hitungan sama dengan tab Evaluasi). Return (data | None, pesan | None).
+    Tidak pernah melempar error, agar report utama tetap terbentuk.
+    """
+    try:
+        plan = muat_rencana(conn, tgl)
+        if plan.empty:
+            return None, "Halaman plan vs aktual tidak disertakan karena tidak ada rencana pada tanggal ini."
+        aktual, sic_jalan = muat_aktual(tgl, tgl)
+        detail = hitung_evaluasi(plan, aktual, sic_jalan, tgl, muat_mesin(conn))
+        # Form shift 3 masih bisa masuk sampai akhir masa tenggang (07:30) keesokan harinya
+        tutup = pd.Timestamp(tgl) + pd.Timedelta(days=1, minutes=CUTOFF_MENIT + GRACE_MENIT)
+        return {"rekap": rekap_evaluasi(detail), "detail": detail[detail['Status Mesin'] != '-'].reset_index(drop=True),
+                "belum_lengkap": _sekarang() < tutup}, None
+    except Exception as e:
+        return None, f"Halaman plan vs aktual tidak dapat dibuat: {e}"
+
+
 def tampilkan_plan_vs_aktual(conn, muat_aktual, proses, awal, akhir, df_sic_lama=None, df_oee_lama=None):
     """Bagian plan pada tab proses. Hanya hari kerja yang sudah selesai dan punya rencana yang dinilai."""
     try:
         satuan = PROSES_UOM[proses[0]]
-        st.markdown(f"### 🎯 Plan vs aktual: {' & '.join(proses)}")
+        st.markdown(f"### 🎯 Plan vs aktual: {', '.join(proses[:-1])} & {proses[-1]}")
         plan = muat_rencana_rentang(conn, awal, akhir)
         ada_plan = plan['proses'].isin(proses).any()
         aktual, sic_jalan = muat_aktual(awal, akhir) if ada_plan or df_sic_lama is not None else (None, None)
@@ -473,16 +531,11 @@ def tampilkan_plan_vs_aktual(conn, muat_aktual, proses, awal, akhir, df_sic_lama
             st.info("Belum ada hari kerja selesai yang punya rencana pada periode ini.")
         else:
             r = rekap_evaluasi(d, proses)
-            target, akt, lain = r['Target'].sum(), r['Aktual Output'].sum(), r['Aktual tanpa plan'].sum()
-            n, ok = int(r['Mesin di-plan'].sum()), int(r['Plan & jalan'].sum())
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Target plan", f"{format_angka(target)} {satuan}")
-            c2.metric("Aktual mesin ter-plan", f"{format_angka(akt)} {satuan}", help="Dari form OEE")
-            c3.metric("Pencapaian plan", f"{akt / target * 100:.1f}%".replace(".", ",") if target > 0 else "-")
-            c4.metric("Kepatuhan mesin", f"{ok / n * 100:.1f}%".replace(".", ",") if n else "-", help="Mesin ter-plan yang jalan dibagi semua mesin ter-plan, dihitung per hari")
-            st.caption(f"Dinilai: {len(hari)} hari kerja yang selesai dan punya rencana ({hari[0]:%d/%m} s.d. {hari[-1]:%d/%m}). {ok} dari {n} mesin-hari jalan. "
-                       f"Output tanpa plan pada hari yang sama: {format_angka(lain)} {satuan}.")
-            g = d.groupby(['Proses', 'Mesin / Line'], sort=False)[['Target', 'Aktual']].sum().reset_index()
+            if satuan == 'Kg':
+                _rekap_per_proses(r, d, hari)
+            else:
+                _rekap_gabungan(r, hari, satuan)
+            g = d[d['UOM'] != '-'].groupby(['Proses', 'Mesin / Line'], sort=False)[['Target', 'Aktual']].sum().reset_index()
             g = g.iloc[::-1]
             fig = go.Figure([
                 go.Bar(y=g['Mesin / Line'], x=g['Aktual'], orientation='h', name='Aktual', marker_color='#2F6FB0',
