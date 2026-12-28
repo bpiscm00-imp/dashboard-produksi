@@ -1005,8 +1005,11 @@ try:
     with tab4:
         st.subheader("📋 Rapport Card Compliance Operator & Missed QC Checklist")
         
-        fonnte_token = st.secrets.get("FONNTE_TOKEN", "T3rQq4tCo8hEAC9ovYpa")
-        wa_target_no = st.secrets.get("WA_TARGET", "6281283430510")
+        # Fitur kirim WhatsApp (Fonnte) NONAKTIF secara default. Untuk mengaktifkan kembali, isi di Streamlit Secrets:
+        #   WA_AKTIF = true, FONNTE_TOKEN = "...", WA_TARGET = "..."   (token & nomor jangan ditulis di kode)
+        fonnte_token = st.secrets.get("FONNTE_TOKEN", "")
+        wa_target_no = st.secrets.get("WA_TARGET", "")
+        wa_aktif = st.secrets.get("WA_AKTIF", False) is True and bool(fonnte_token) and bool(wa_target_no)
         
         col_m1, col_m2 = st.columns([2, 3])
         with col_m1:
@@ -1147,7 +1150,7 @@ try:
                         sign = "+" if s['selisih'] > 0 else ""
                         st.warning(f"• **{s['mesin']}**{tgl_s} (Batch: `{s['batch']}`)\n  ↳ Akurasi: **{s['akurasi']}** (OEE: {s['oeeOut']:,.0f} vs SIC: {s['sicOut']:,.0f} | Diff: {sign}{s['selisih']:,.0f} Pcs)")
                 
-                if st.button(f"📲 Kirim Rapport Card {selected_op} via WhatsApp (Fonnte)"):
+                if wa_aktif and st.button(f"📲 Kirim Rapport Card {selected_op} via WhatsApp (Fonnte)"):
                     msg_wa = build_wa_msg_operator(card_user, periode_judul)
                     res_wa = send_fonnte_wa(fonnte_token, wa_target_no, msg_wa)
                     if res_wa.get("status") or res_wa.get("detail"):
@@ -1163,7 +1166,7 @@ try:
         
         if qc_pending:
             st.dataframe(pd.DataFrame(qc_pending), use_container_width=True)
-            if st.button("📲 Send Alert Missed QC List via WhatsApp (Fonnte)"):
+            if wa_aktif and st.button("📲 Send Alert Missed QC List via WhatsApp (Fonnte)"):
                 msg_qc = build_wa_msg_qc(qc_pending, periode_judul)
                 res_qc = send_fonnte_wa(fonnte_token, wa_target_no, msg_qc)
                 if res_qc.get("status") or res_qc.get("detail"):
