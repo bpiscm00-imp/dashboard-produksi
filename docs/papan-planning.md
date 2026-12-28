@@ -44,6 +44,10 @@ Saklar di Streamlit Secrets: `PLANNING_AKTIF` (tampil atau sembunyi untuk semua 
 10. Baris ringkasan papan (jumlah rencana dan manpower) mengikuti filter shift dan site.
 11. Papan memperbarui diri otomatis, dan tampilan ponsel.
 
+### Batasan data: sinkron sekali sehari
+Data aktual masuk ke Supabase sekali sehari pukul 07:00, jadi realisasi hari berjalan hampir kosong sampai besok pagi.
+Rinciannya ada di `docs/optimalisasi-dashboard.md`.
+
 ### Lanjutan: status mesin digabung dengan rencana
 Dikerjakan **setelah planning dipakai rutin**, belum sekarang. Melanjutkan status mesin di tab "Monitoring Operasional & WIP"
 (Aktif, Jalan hari ini, Tidak ada aktivitas hari ini) menjadi:
